@@ -264,6 +264,8 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
       const done = await host.post<Done>('publish', { file: target.file, destination, ...(plan?.posted_by_other ? { take_over: true } : {}), ...(plan?.reply && !posting ? { no_reply: true } : {}), ...(plan?.reply_offered && posting ? { post_reply: true } : {}), ...(first ? { properties: chosenProperties, mentions: chosenMentions } : {}) });
       if (done.reply_error) host.toast(t('replyFailed'), 'error', done.reply_error);
       else host.toast(t('sent', { destination }), 'success');
+      // the app's posted sound, on an app new enough to play one (host.sound, eidosmd 0.30)
+      if ('sound' in host && typeof host.sound === 'function') host.sound('posted');
       close();
     } catch (cause) {
       setProblem(reason(cause));
