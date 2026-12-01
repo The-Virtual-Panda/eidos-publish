@@ -26,6 +26,6 @@ Each release carries the plugin's own `README.md` with its other files, built in
 Browse in Eidos MD searches a plugin's title, name, description, and its listing's keywords, and the keywords live only in the Registry listing, so give them when a plugin is first listed:
 
 ```bash
-eidos publish --plugin plugins/teams/dist --ref teams-v0.1.0 --keywords "publish,teams,microsoft-teams,channel,chat,message,post,share,announce"
-eidos publish --plugin plugins/slack/dist --ref slack-v0.1.0 --keywords "publish,slack,channel,chat,message,post,share,announce"
+eidos registry publish --plugin plugins/teams/dist --ref teams-v0.1.0 --keywords "publish,teams,microsoft-teams,channel,chat,message,post,share,announce"
+eidos registry publish --plugin plugins/slack/dist --ref slack-v0.1.0 --keywords "publish,slack,channel,chat,message,post,share,announce"
 ```
