@@ -4,3 +4,6 @@ dist/
 
 # a local trial against a real Teams tenant: its root, app data, and credentials file, never committed
 trial/
+
+# Eidos project: online, synced, not git
+/Blueprints/
