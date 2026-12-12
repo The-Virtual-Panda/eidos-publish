@@ -1,0 +1,7 @@
+# Eidos projects kept online rather than in this repository. Each path is brought in from its server when the
+# repository is opened in Eidos MD or with `eidos sync pull`. Written by Eidos MD; change it from the app.
+projects:
+  - path: Blueprints
+    service: https://online.eidosmd.com
+    project: c3edf64e77f24a95
+    name: Publish to Teams and Slack
