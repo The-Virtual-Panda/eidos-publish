@@ -14,7 +14,8 @@ function SignIn({ account, reload }: { account: Account | null; reload: () => vo
   const { t } = host;
   const [signing, setSigning] = useState<Signing | null>(null);
   const [refusal, setRefusal] = useState<Refused | null>(null);
-  const [busy, setBusy] = useState(false);
+  // what is under way: starting a sign-in, or signing out
+  const [busy, setBusy] = useState<'in' | 'out' | null>(null);
 
   // the sign-in is finished in the browser, so this asks until Microsoft answers
   useEffect(() => {
@@ -53,22 +54,30 @@ function SignIn({ account, reload }: { account: Account | null; reload: () => vo
     };
   }, [hostRef, signing, reload, t]);
 
-  const act = async (work: () => Promise<unknown>): Promise<void> => {
-    setBusy(true);
+  const act = async (doing: 'in' | 'out', work: () => Promise<unknown>): Promise<void> => {
+    setBusy(doing);
     try {
       await work();
     } catch (cause) {
       host.toast(t('failed'), 'error', reason(cause));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
+  // at the level asked for: updating a sign-in that edits keeps it editing
   const signIn = (edit: boolean): Promise<void> =>
-    act(async () => {
+    act('in', async () => {
       setRefusal(null);
       setSigning(await host.post<Signing>('login/start', { edit }));
     });
 
+  const signingIn = busy === 'in' || signing !== null;
+  // what this sign-in should cover at its level and does not: one made by an older version, or granted less
+  const lacking = account
+    ? [account.can_name_teams === false ? t('lackTeamNames') : null, account.can_edit && account.can_mention_tags === false ? t('lackTags') : null, account.can_mention === false ? t('lackMentions') : null].filter(
+        (what): what is string => what !== null,
+      )
+    : [];
   return (
     <Card>
       <SettingsHead>{t('account')}</SettingsHead>
@@ -77,22 +86,34 @@ function SignIn({ account, reload }: { account: Account | null; reload: () => vo
         {...(account ? { hint: account.can_edit ? t('canEdit') : t('cannotEdit') } : {})}
         control={
           account ? (
-            <Button disabled={busy} onClick={() => void act(() => host.post('logout').then(reload))}>
-              {t('signOut')}
+            <Button disabled={busy !== null} aria-busy={busy === 'out'} onClick={() => void act('out', () => host.post('logout').then(reload))}>
+              {busy === 'out' ? t('signingOut') : t('signOut')}
             </Button>
           ) : (
-            <Button variant="primary" disabled={busy || signing !== null} data-testid="teams-sign-in" onClick={() => void signIn(false)}>
-              {t('signIn')}
+            <Button variant="primary" disabled={busy !== null || signing !== null} aria-busy={signingIn} data-testid="teams-sign-in" onClick={() => void signIn(false)}>
+              {signingIn ? t('signingInButton') : t('signIn')}
             </Button>
           )
         }
       />
+      {account && lacking.length > 0 && (
+        <Notice tone="warn">
+          <Row justify="between" gap="sm" align="center">
+            <Text size="sm" data-testid="teams-lacking">
+              {t('lacking', { what: lacking.join(', ') })}
+            </Text>
+            <Button size="sm" disabled={busy !== null || signing !== null} aria-busy={signingIn} data-testid="teams-update-sign-in" onClick={() => void signIn(account.can_edit)}>
+              {signingIn ? t('signingInButton') : t('updateSignIn')}
+            </Button>
+          </Row>
+        </Notice>
+      )}
       {account && !account.can_edit && (
         <SettingRow
           label={t('enableEdit')}
           hint={t('enableEditHint')}
           control={
-            <Button disabled={busy || signing !== null} onClick={() => void signIn(true)}>
+            <Button disabled={busy !== null || signing !== null} onClick={() => void signIn(true)}>
               {t('enableEdit')}
             </Button>
           }

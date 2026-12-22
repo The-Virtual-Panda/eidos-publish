@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { changeBetween, measure, replyLines, worthReplying } from '../../../packages/core/src/change.ts';
+import { templateDefaults, withoutDefaults } from '../../../packages/core/src/defaults.ts';
 import { ProviderError } from '../../../packages/core/src/errors.ts';
 import { parse, plainText } from '../../../packages/core/src/render.ts';
 import { teamsHtml, teamsReply } from '../src/html.ts';
@@ -173,4 +174,49 @@ test('REQ12: a request to the sign-in port without its state neither ends the si
   assert.equal(forged.status, 404);
   assert.deepEqual(signIn.poll(), { state: 'pending' });
   signIn.close();
+});
+
+// What a message leaves out: a section still as its template has it, or holding nothing a reader would see.
+const kept = (markdown: string, template: string | null = null): { plain: string; skipped: string[]; removed: boolean } => {
+  const parsed = parse(markdown, 'fallback', 'Standup');
+  const left = withoutDefaults(parsed.tokens, template === null ? null : templateDefaults(template, parsed.title));
+  return { plain: plainText({ ...parsed, tokens: left.tokens }), skipped: left.skipped.map((held) => held.heading), removed: left.removed };
+};
+const MEETING = '<!-- How to use this template. -->\n# {{title}}\n\n## Agenda\n\n<!-- eidosmd:required -->\n<!-- /eidosmd:required -->\n\n_What the meeting covers._\n\n-\n\n## Recap\n\n_What happened._\n\n-\n\n### Decisions\n\n- [ ]\n';
+
+test('a section judged by its heading: the template text out, a person-written change in', () => {
+  assert.deepEqual(kept('# Standup\n\n## Agenda\n\n-\n\n## Recap\n\n-\n', MEETING), { plain: '# Standup', skipped: ['Agenda', 'Recap'], removed: true });
+  assert.equal(kept('# Standup\n\n## Agenda\n\n- Plan the release\n\n## Recap\n\n-\n', MEETING).plain, '# Standup\n## Agenda\n- Plan the release');
+  // a line ending, a bullet mark, or spacing is not a change
+  assert.deepEqual(kept('# Standup\r\n\r\n## Agenda\r\n\r\n*   \r\n', MEETING).skipped, ['Agenda']);
+  // the template's intent and its marks carried into the file are not a person's words either
+  assert.deepEqual(kept('# Standup\n\n## Agenda\n\n<!-- eidosmd:required -->\n<!-- /eidosmd:required -->\n\n_What the meeting covers._\n\n-\n', MEETING).skipped, ['Agenda']);
+});
+
+test('nested headings: a sub-section on its own, its parent only when every one under it went', () => {
+  assert.deepEqual(kept('# Standup\n\n## Recap\n\n-\n\n### Decisions\n\n- [ ]\n', MEETING).skipped, ['Recap', 'Decisions']);
+  const filled = kept('# Standup\n\n## Recap\n\n-\n\n### Decisions\n\n- [x] Ship on Friday\n', MEETING);
+  assert.deepEqual(filled.skipped, []);
+  assert.equal(filled.plain, '# Standup\n## Recap\n- \n### Decisions\n- [x] Ship on Friday');
+  // a parent with words of its own stays, its empty sub-section goes
+  assert.deepEqual(kept('# Standup\n\n## Recap\n\n- We met.\n\n### Decisions\n\n- [ ]\n', MEETING).skipped, ['Decisions']);
+});
+
+test('a section with nothing to see goes in any file, template or not; a table, an image, or code never does', () => {
+  assert.deepEqual(kept('# Standup\n\nIntro.\n\n## Empty\n\n<!-- later -->\n\n- \n- [ ]\n\n## Kept\n\nWords.\n'), { plain: '# Standup\nIntro.\n## Kept\nWords.', skipped: ['Empty'], removed: true });
+  assert.deepEqual(kept('# Notes\n\n## Table\n\n| a |\n| - |\n| |\n\n## Image\n\n![](x.png)\n\n## Code\n\n```\n```\n').skipped, []);
+  // a section the template does not have is judged the same way
+  assert.deepEqual(kept('# Standup\n\n## Agenda\n\n- One\n\n## Extra\n\n', MEETING).skipped, ['Extra']);
+  // nothing left out says nothing removed, so a file with only a title still sends
+  assert.equal(kept('# Standup\n').removed, false);
+});
+
+test('a section left out says whether it held its template text or nothing', () => {
+  const parsed = parse('# Standup\n\n## Agenda\n\n-\n\n## Extra\n', 'fallback');
+  assert.deepEqual(withoutDefaults(parsed.tokens, templateDefaults('# {{title}}\n\n## Agenda\n\n_Intent._\n\n-\n', parsed.title)).skipped, [
+    { heading: 'Agenda', reason: 'template' },
+    { heading: 'Extra', reason: 'empty' },
+  ]);
+  const filled = parse('# Standup\n\n## Agenda\n\n- Review the plan\n', 'fallback');
+  assert.deepEqual(withoutDefaults(filled.tokens, templateDefaults('# {{title}}\n\n## Agenda\n\n- Review the plan\n', filled.title)).skipped, [{ heading: 'Agenda', reason: 'template' }]);
 });

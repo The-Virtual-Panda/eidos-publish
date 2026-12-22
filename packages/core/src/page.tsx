@@ -43,6 +43,7 @@ export interface Account {
   can_edit: boolean;
   can_mention?: boolean;
   can_name_teams?: boolean;
+  can_mention_tags?: boolean;
 }
 interface Mention {
   kind: 'person' | 'tag' | 'channel';
@@ -54,12 +55,28 @@ interface Mention {
 interface State {
   destinations: Destination[];
   account: Account | null;
+  // a channel's team is being looked up
+  naming_teams?: boolean;
 }
 interface StandingRow {
   destination: string;
   label: string;
+  channel_name: string;
+  team_name: string | null;
   state: 'current' | 'changed' | 'unpublished';
   url: string | null;
+  at: string | null;
+  by: string | null;
+  posted_at: string | null;
+  posted_by: string | null;
+  replies: number | null;
+  mentions: Mention[];
+  shared: string[];
+  posted_by_other: string | null;
+  since: { added: string[]; edited: string[]; removed: string[] } | null;
+  sent_text: string | null;
+  sections: string[];
+  skipped: Array<{ heading: string; reason: 'template' | 'empty' }>;
 }
 interface Standing {
   file: string;
@@ -99,26 +116,38 @@ export function useHostRef(host: PluginHost): { current: PluginHost } {
   return ref;
 }
 
+interface MentionSearch {
+  mentions: Mention[];
+  tags: 'ok' | 'unavailable' | 'failed';
+  tags_error?: string;
+}
+// One search, for the query it was made for: never shown under another.
+type Search = { query: string; state: 'searching' } | { query: string; state: 'done'; answer: MentionSearch } | { query: string; state: 'failed'; error: string };
+
 // Who to mention, found by typing. `destination` narrows it to one channel; left out, it looks across all of them.
-function MentionPicker({ destination, chosen, onChange, onProblem }: { destination?: string; chosen: Mention[]; onChange: (next: Mention[]) => void; onProblem: (cause: unknown) => void }): JSX.Element {
+// `editing` is whether the sign-in is the editing one: a plain one cannot search tags, by design.
+function MentionPicker({ destination, chosen, onChange, editing }: { destination?: string; chosen: Mention[]; onChange: (next: Mention[]) => void; editing: boolean }): JSX.Element {
   const host = usePluginHost();
   const hostRef = useHostRef(host);
   const { t } = host;
   const [query, setQuery] = useState('');
-  const [found, setFound] = useState<Mention[]>([]);
+  const [search, setSearch] = useState<Search | null>(null);
   useEffect(() => {
-    if (query.trim() === '') {
-      setFound([]);
+    const asked = query.trim();
+    if (asked === '') {
+      setSearch(null);
       return;
     }
+    // searching from the first keystroke, the wait before asking included
+    setSearch({ query: asked, state: 'searching' });
     let live = true;
     const timer = setTimeout(() => {
-      hostRef.current.post<Mention[]>('mentions', { ...(destination ? { destination } : {}), query }).then(
-        (next) => {
-          if (live) setFound(next);
+      hostRef.current.post<MentionSearch>('mentions', { ...(destination ? { destination } : {}), query: asked }).then(
+        (answer) => {
+          if (live) setSearch({ query: asked, state: 'done', answer });
         },
         (cause) => {
-          if (live) onProblem(cause);
+          if (live) setSearch({ query: asked, state: 'failed', error: reason(cause) });
         },
       );
     }, 250);
@@ -126,9 +155,11 @@ function MentionPicker({ destination, chosen, onChange, onProblem }: { destinati
       live = false;
       clearTimeout(timer);
     };
-    // onProblem is a fresh function each render, and a search only follows what was typed
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostRef, destination, query]);
+  const current = search !== null && search.query === query.trim() ? search : null;
+  const answer = current?.state === 'done' ? current.answer : null;
+  const found = (answer?.mentions ?? []).filter((held) => !chosen.some((other) => other.kind === held.kind && other.id === held.id));
+  const tagsNote = answer === null ? null : answer.tags === 'failed' ? t('mentionTagsFailed') : answer.tags === 'unavailable' ? t(editing ? 'mentionTagsMissing' : 'mentionTagsPlain') : null;
   return (
     <Stack gap="xs">
       {chosen.length > 0 && (
@@ -143,22 +174,42 @@ function MentionPicker({ destination, chosen, onChange, onProblem }: { destinati
       <Input aria-label={t('mentionTitle')} placeholder={t('mentionPlaceholder')} value={query} data-testid="publish-mention" onChange={(event: { target: HTMLInputElement }) => setQuery(event.target.value)} />
       {found.length > 0 && (
         <Row gap="xs" wrap>
-          {found
-            .filter((held) => !chosen.some((other) => other.kind === held.kind && other.id === held.id))
-            .map((held) => (
-              <Button
-                key={`${held.kind}:${held.id}`}
-                size="sm"
-                onClick={() => {
-                  onChange([...chosen, held]);
-                  setQuery('');
-                }}
-              >
-                {held.kind === 'person' ? held.name : `${held.name} (${t(held.kind === 'tag' ? 'mentionTag' : 'mentionChannel')})`}
-              </Button>
-            ))}
+          {found.map((held) => (
+            <Button
+              key={`${held.kind}:${held.id}`}
+              size="sm"
+              onClick={() => {
+                onChange([...chosen, held]);
+                setQuery('');
+              }}
+            >
+              {held.kind === 'person' ? held.name : `${held.name} (${t(held.kind === 'tag' ? 'mentionTag' : 'mentionChannel')})`}
+            </Button>
+          ))}
         </Row>
       )}
+      <div role="status" aria-live="polite" data-testid="publish-mention-state">
+        {current?.state === 'searching' && (
+          <Text size="sm" tone="muted" block>
+            {t('mentionSearching')}
+          </Text>
+        )}
+        {answer && answer.mentions.length === 0 && (
+          <Text size="sm" tone="muted" block>
+            {t('mentionNone')}
+          </Text>
+        )}
+        {current?.state === 'failed' && (
+          <Text size="sm" tone="error" block>
+            {current.error}
+          </Text>
+        )}
+        {tagsNote && (
+          <Text size="sm" tone="faint" block>
+            {tagsNote}
+          </Text>
+        )}
+      </div>
     </Stack>
   );
 }
@@ -175,6 +226,8 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
   const [signedAt, setSignedAt] = useState(0);
   const [destination, setDestination] = useState('');
   const [plan, setPlan] = useState<Plan | null>(null);
+  // the plan is being worked out again (another channel, property, or sign-in), so the one shown may be stale
+  const [planning, setPlanning] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   // what the person chose for a first post, null until they touch it, which leaves the channel's last choice
@@ -237,12 +290,19 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
     if (!target || !destination) return;
     let live = true;
     setProblem(null);
+    setPlanning(true);
     hostRef.current.post<Plan>('plan', { file: target.file, destination, ...(properties ? { properties } : {}) }).then(
       (next) => {
-        if (live) setPlan(next);
+        if (!live) return;
+        setPlan(next);
+        setPlanning(false);
       },
       (cause) => {
-        if (live) setProblem(reason(cause));
+        if (!live) return;
+        // the plan shown was another choice's, so it must not stay there to be sent
+        setPlan(null);
+        setProblem(reason(cause));
+        setPlanning(false);
       },
     );
     return () => {
@@ -287,12 +347,12 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
           {sendable && (
             <Button
               variant="primary"
-              disabled={sending || signedOut}
+              disabled={sending || planning || signedOut}
               data-testid="publish-send"
               {...(signedOut ? { 'data-tip': t('signInFirst', { service }), 'data-tip-pos': 'top' } : {})}
               onClick={() => void send()}
             >
-              {plan?.posted_by_other ? t('sendAnyway') : t('send', { service })}
+              {sending ? t('sending') : plan?.posted_by_other ? t('sendAnyway') : t('send', { service })}
             </Button>
           )}
         </Row>
@@ -320,15 +380,25 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
           <SettingRow
             label={t('destination')}
             control={
-              <Select aria-label={t('destination')} value={destination} onChange={(event: { target: HTMLSelectElement }) => {
-                setDestination(event.target.value);
-                setPostUpdate(null);
-              }}>
-                {(destinations ?? []).map((held) => (
-                  <option key={held.name} value={held.name}>
-                    {channelLabel(held)}
-                  </option>
-                ))}
+              <Select
+                aria-label={t('destination')}
+                value={destinations === null ? '' : destination}
+                disabled={destinations === null}
+                aria-busy={destinations === null}
+                onChange={(event: { target: HTMLSelectElement }) => {
+                  setDestination(event.target.value);
+                  setPostUpdate(null);
+                }}
+              >
+                {destinations === null ? (
+                  <option value="">{t('loading')}</option>
+                ) : (
+                  destinations.map((held) => (
+                    <option key={held.name} value={held.name}>
+                      {channelLabel(held)}
+                    </option>
+                  ))
+                )}
               </Select>
             }
           />
@@ -343,9 +413,18 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
         {!plan && !problem && destinations?.length !== 0 && <SkeletonBar height={120} />}
         {plan && (
           <Stack gap="sm">
-            <Text size="sm" weight="strong" block>
-              {said}
-            </Text>
+            <Row gap="sm" justify="between">
+              <Text size="sm" weight="strong">
+                {said}
+              </Text>
+              <div role="status" aria-live="polite">
+                {planning && (
+                  <Text size="sm" tone="muted" data-testid="publish-updating">
+                    {t('updating')}
+                  </Text>
+                )}
+              </div>
+            </Row>
             {plan.posted_by_other ? (
               <Notice tone="warn">{plan.reason}</Notice>
             ) : (
@@ -361,7 +440,7 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
                 </Text>
                 {first.can_mention ? (
                   <>
-                    <MentionPicker destination={destination} chosen={chosenMentions} onChange={setMentions} onProblem={(cause) => setProblem(reason(cause))} />
+                    <MentionPicker destination={destination} chosen={chosenMentions} onChange={setMentions} editing={account?.can_edit === true} />
                     <Text size="sm" tone="muted" block>
                       {t('mentionHint')}
                     </Text>
@@ -436,30 +515,334 @@ function PublishDialog({ service, mentionable, SignIn, MessagePreview }: { servi
   );
 }
 
-// The open file against each channel, beside it in the Auxiliary Sidebar.
-function PublishedView({ service }: { service: string }): JSX.Element {
+// ---- the sidebar: the open file against each channel ------------------------------------
+
+// The page's language, as the host draws it.
+const pageLanguage = (): string => (typeof document !== 'undefined' && document.documentElement.lang) || (typeof navigator !== 'undefined' ? navigator.language : 'en');
+
+// Relative only for today; any other day as its date and time, `Dec 21, 2026, 9:02 AM` in English.
+export function stamp(iso: string, language: string, now: Date = new Date()): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return iso;
+  if (at.toDateString() === now.toDateString()) {
+    const minutes = Math.round((at.getTime() - now.getTime()) / 60_000);
+    const relative = new Intl.RelativeTimeFormat(language, { numeric: 'auto' });
+    return Math.abs(minutes) < 60 ? relative.format(minutes, 'minute') : relative.format(Math.round(minutes / 60), 'hour');
+  }
+  return new Intl.DateTimeFormat(language, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(at);
+}
+
+const box = { border: '1px solid var(--color-line)', borderRadius: 'var(--radius-lg, 10px)', background: 'var(--color-canvas)' } as const;
+
+function Chevron({ open }: { open: boolean }): JSX.Element {
+  return (
+    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flex: 'none', transform: open ? 'rotate(90deg)' : undefined }}>
+      <path d="m9 18 6-6-6-6" />
+    </svg>
+  );
+}
+
+function OpenOut(): JSX.Element {
+  return (
+    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M15 3h6v6" />
+      <path d="M10 14 21 3" />
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    </svg>
+  );
+}
+
+// A person by their real name, set apart when it is whoever is reading.
+function Person({ name }: { name: string }): JSX.Element {
+  const { user } = usePluginHost();
+  const me = user !== null && (name === user.alias || name === user.name);
+  const shown = me && name === user.alias ? user.name : name;
+  return <span style={me ? { color: 'var(--color-accent)', fontWeight: 500 } : undefined}>{shown}</span>;
+}
+
+function Chips({ mentions }: { mentions: Mention[] }): JSX.Element {
+  return (
+    <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4 }}>
+      {mentions.map((mention) => (
+        <span key={`${mention.kind}:${mention.id}`} style={{ borderRadius: 3, padding: '0 4px', background: 'var(--color-accent-soft)', color: 'var(--color-accent)' }}>
+          {`@${mention.name}`}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function Heading({ children }: { children: string }): JSX.Element {
+  return (
+    <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--color-muted)' }} role="heading" aria-level={3}>
+      {children}
+    </div>
+  );
+}
+
+// Labels beside values, the labels a column of their own.
+function Facts({ rows, width = 84 }: { rows: Array<[string, JSX.Element | string]>; width?: number }): JSX.Element | null {
+  if (rows.length === 0) return null;
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: `${width}px minmax(0, 1fr)`, columnGap: 12, rowGap: 6 }}>
+      {rows.map(([label, value], index) => (
+        <div key={index} style={{ display: 'contents' }}>
+          <Text size="sm" tone="muted">
+            {label}
+          </Text>
+          <Text size="sm">{value}</Text>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// The message as last sent, from its plain text: every line drawn as text, none of it as markup.
+function SentMessage({ text, mentions }: { text: string; mentions: Mention[] }): JSX.Element {
+  const lines = text.split('\n');
+  const blocks: JSX.Element[] = [];
+  let items: Array<{ key: number; text: string }> = [];
+  let beforeHeading = true;
+  const flush = (key: number): void => {
+    if (items.length === 0) return;
+    blocks.push(
+      <ul key={`list-${key}`} style={{ margin: 0, paddingLeft: 16, listStyle: 'disc', display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {items.map((item) => (
+          <li key={item.key}>
+            <Text size="sm">{item.text}</Text>
+          </li>
+        ))}
+      </ul>,
+    );
+    items = [];
+  };
+  lines.forEach((line, index) => {
+    const heading = /^(#{1,6}) (.*)$/.exec(line);
+    const item = /^\s*- (?:\[([ xX])\] )?(.*)$/.exec(line);
+    if (item) {
+      items.push({ key: index, text: `${item[1] === undefined ? '' : item[1] === ' ' ? '☐ ' : '☑ '}${item[2] ?? ''}` });
+      return;
+    }
+    flush(index);
+    if (heading) {
+      const title = index === 0;
+      if (!title) beforeHeading = false;
+      blocks.push(
+        <Text key={index} size={title ? 'md' : 'sm'} weight="strong" block>
+          {heading[2]}
+        </Text>,
+      );
+      return;
+    }
+    if (line.trim() === '') return;
+    // the shared properties sit under the title, `Label: value`
+    blocks.push(
+      <Text key={index} size="sm" tone={beforeHeading && /^[^:]{1,60}: /.test(line) ? 'muted' : 'default'} block>
+        {line.replace(/^\\#/, '#')}
+      </Text>,
+    );
+  });
+  flush(lines.length);
+  return (
+    <div style={{ ...box, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }} data-testid="publish-sent-message">
+      {blocks}
+      {mentions.length > 0 && (
+        <div>
+          <Chips mentions={mentions} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ChannelDetail({ row, file, service, mentionable, folded }: { row: StandingRow; file: string; service: string; mentionable: boolean; folded: boolean }): JSX.Element {
+  const host = usePluginHost();
+  const { t } = host;
+  const language = pageLanguage();
+  const [messageOpen, setMessageOpen] = useState(false);
+  const when = (iso: string): string => stamp(iso, language);
+  const by = (name: string | null): JSX.Element | null =>
+    name ? (
+      <>
+        <br />
+        {`${t('by')} `}
+        <Person name={name} />
+      </>
+    ) : null;
+  const facts: Array<[string, JSX.Element | string]> = [];
+  if (row.state === 'unpublished') {
+    if (mentionable) facts.push([t('willMention'), row.mentions.length > 0 ? <Chips mentions={row.mentions} /> : t('nobody')]);
+    facts.push([t('willShare'), row.shared.length > 0 ? row.shared.join(', ') : t('nothing')]);
+  } else {
+    // an older record knows only its latest publish, so that is all it says
+    if (row.posted_at)
+      facts.push([
+        t('factPosted'),
+        <>
+          {when(row.posted_at)}
+          {by(row.posted_by)}
+        </>,
+      ]);
+    if (row.at && row.at !== row.posted_at)
+      facts.push([
+        t('factUpdated'),
+        <>
+          {when(row.at)}
+          {row.posted_at ? null : by(row.by)}
+        </>,
+      ]);
+    if (mentionable) facts.push([t('factMentioned'), row.mentions.length > 0 ? <Chips mentions={row.mentions} /> : t('nobody')]);
+    facts.push([t('factShared'), row.shared.length > 0 ? row.shared.join(', ') : t('nothing')]);
+    if (row.replies !== null) facts.push([t('factReplies'), row.replies === 0 ? t('repliesNone') : row.replies === 1 ? t('repliesOne') : t('repliesMany', { count: row.replies })]);
+  }
+  const since: Array<[string, string]> | null = row.since && [
+    ...row.since.added.map((line): [string, string] => [t('added'), line]),
+    ...row.since.edited.map((line): [string, string] => [t('edited'), line]),
+    ...row.since.removed.map((line): [string, string] => [t('removed'), line]),
+  ];
+  const publish = row.state !== 'current' && (
+    <Button size="sm" variant={row.posted_by_other ? 'default' : 'primary'} data-testid="publish-now" onClick={() => openDialog?.(file, row.destination)}>
+      {row.posted_by_other ? t('sendAnyway') : row.state === 'changed' ? t('publishUpdate') : t('publish')}
+    </Button>
+  );
+  return (
+    <Stack gap="md">
+      {row.posted_by_other && (
+        <div style={{ border: '1px solid var(--color-line)', borderRadius: 'var(--radius-control, 7px)', background: 'var(--color-raised)', padding: '8px 10px' }}>
+          <Text size="sm">{t('otherAuthor', { name: row.posted_by_other })}</Text>
+        </div>
+      )}
+      {(publish || row.url) && (
+        <Row gap="sm" wrap>
+          {!row.posted_by_other && publish}
+          {row.url && (
+            <Button size="sm" onClick={() => window.open(row.url!, '_blank', 'noopener')}>
+              <OpenOut />
+              {` ${t('openIn', { service })}`}
+            </Button>
+          )}
+          {row.posted_by_other && publish}
+        </Row>
+      )}
+      {since && since.length > 0 && (
+        <Stack gap="xs">
+          <Heading>{t('sinceTitle')}</Heading>
+          <div style={{ ...box, padding: '10px 12px' }} data-testid="publish-since">
+            <Facts rows={since} width={64} />
+          </div>
+        </Stack>
+      )}
+      <Facts rows={facts} />
+      {row.state === 'unpublished' && row.sections.length > 0 && (
+        <Stack gap="xs">
+          <Heading>{t('willSend')}</Heading>
+          {row.sections.map((section) => (
+            <Text key={section} size="sm" block>
+              {section}
+            </Text>
+          ))}
+        </Stack>
+      )}
+      {row.sent_text !== null &&
+        (folded ? (
+          <Stack gap="xs">
+            <button
+              type="button"
+              aria-expanded={messageOpen}
+              onClick={() => setMessageOpen((open) => !open)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, border: 0, background: 'transparent', padding: 0, cursor: 'pointer', color: 'var(--color-accent)', font: 'inherit', fontSize: 13 }}
+            >
+              <Chevron open={messageOpen} />
+              {t('messageIn', { service })}
+            </button>
+            {messageOpen && <SentMessage text={row.sent_text} mentions={row.mentions} />}
+          </Stack>
+        ) : (
+          <Stack gap="xs">
+            <Heading>{t('messageIn', { service })}</Heading>
+            <SentMessage text={row.sent_text} mentions={row.mentions} />
+          </Stack>
+        ))}
+      {row.skipped.length > 0 && (
+        <Stack gap="xs">
+          <Heading>{t('notSent')}</Heading>
+          {row.skipped.map((held) => (
+            <Row key={held.heading} justify="between" gap="sm">
+              <Text size="sm">{held.heading}</Text>
+              <Text size="sm" tone="faint">
+                {held.reason === 'template' ? t('onlyTemplate') : t('emptySection')}
+              </Text>
+            </Row>
+          ))}
+        </Stack>
+      )}
+    </Stack>
+  );
+}
+
+function StateBadge({ state }: { state: StandingRow['state'] }): JSX.Element {
+  const { t } = usePluginHost();
+  return <Badge tone={state === 'current' ? 'ok' : state === 'changed' ? 'warn' : 'default'}>{{ current: t('stateCurrent'), changed: t('stateChanged'), unpublished: t('stateUnpublished') }[state]}</Badge>;
+}
+
+function ChannelHead({ row }: { row: StandingRow }): JSX.Element {
+  return (
+    <Row justify="between" gap="sm" align="start">
+      <div style={{ minWidth: 0 }}>
+        <Text weight="strong" block>
+          {row.channel_name || row.destination}
+        </Text>
+        {row.team_name && (
+          <Text size="sm" tone="muted" block>
+            {row.team_name}
+          </Text>
+        )}
+      </div>
+      <StateBadge state={row.state} />
+    </Row>
+  );
+}
+
+// The open file against each channel, beside it in the Auxiliary Sidebar: one channel drawn open, several each folded
+// to a line, the one that needs attention open first. Nothing sends from here: every action opens the dialog.
+function PublishedView({ service, mentionable }: { service: string; mentionable: boolean }): JSX.Element {
   const host = usePluginHost();
   const hostRef = useHostRef(host);
   const { t } = host;
   const file = fileOf(useOpen() as OpenFile);
   const [standing, setStanding] = useState<Standing | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  // the channel the person opened, '' for none; null until they choose, which opens the one needing attention
+  const [open, setOpen] = useState<string | null>(null);
+  // the file the view is on now: an answer for one the person has left is dropped
+  const fileRef = useRef(file);
+  fileRef.current = file;
   const load = useCallback(() => {
     if (!file) return;
     hostRef.current.get<Standing>(`standing?file=${encodeURIComponent(file)}`).then(
       (next) => {
+        if (fileRef.current !== file) return;
         setStanding(next);
         setProblem(null);
       },
-      (cause) => setProblem(reason(cause)),
+      (cause) => {
+        if (fileRef.current === file) setProblem(reason(cause));
+      },
     );
   }, [hostRef, file]);
-  useEffect(load, [load]);
+  useEffect(() => {
+    // another file: its own channels, drawn fresh
+    setStanding(null);
+    setProblem(null);
+    setOpen(null);
+    load();
+  }, [load]);
   usePluginEvent('changed', load);
   useFileChanges(load);
-  if (problem) return <Notice tone="error">{problem}</Notice>;
   if (!standing)
-    return (
+    return problem ? (
+      <Notice tone="error">{problem}</Notice>
+    ) : (
       <Stack pad="sm" gap="sm">
         <SkeletonBar height={16} />
         <SkeletonBar height={16} />
@@ -478,61 +861,102 @@ function PublishedView({ service }: { service: string }): JSX.Element {
         </Row>
       </Stack>
     );
-  const label = { current: t('stateCurrent'), changed: t('stateChanged'), unpublished: t('stateUnpublished') };
+  const error = problem && <Notice tone="error">{problem}</Notice>;
+  if (standing.rows.length === 1) {
+    const row = standing.rows[0]!;
+    return (
+      <Stack pad="sm" gap="md" data-testid="publish-view">
+        {error}
+        <ChannelHead row={row} />
+        <ChannelDetail row={row} file={standing.file} service={service} mentionable={mentionable} folded={false} />
+      </Stack>
+    );
+  }
+  const opened = open ?? (standing.rows.find((row) => row.state === 'changed') ?? standing.rows[0]!).destination;
+  const language = pageLanguage();
   return (
-    <Stack pad="sm" gap="md">
-      {standing.rows.map((row) => (
-        <Stack key={row.destination} gap="xs">
-          <Row justify="between">
-            <Text size="sm" weight="strong">
-              {row.label}
-            </Text>
-            <Badge tone={row.state === 'current' ? 'ok' : row.state === 'changed' ? 'warn' : 'default'}>{label[row.state]}</Badge>
-          </Row>
-          <Row gap="sm">
-            {row.state !== 'current' && (
-              <Button size="sm" variant="primary" data-testid="publish-now" onClick={() => openDialog?.(standing.file, row.destination)}>
-                {t('publishNow')}
-              </Button>
-            )}
-            {row.url && (
-              <Button size="sm" onClick={() => window.open(row.url!, '_blank', 'noopener')}>
-                {t('openIn', { service })}
-              </Button>
-            )}
-          </Row>
-        </Stack>
-      ))}
+    <Stack pad="sm" gap="md" data-testid="publish-view">
+      {error}
+      {standing.rows.map((row) =>
+        row.destination === opened ? (
+          <div key={row.destination} style={{ ...box, padding: 12 }}>
+            <Stack gap="md">
+              <button type="button" aria-expanded onClick={() => setOpen('')} style={{ border: 0, background: 'transparent', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit', font: 'inherit' }}>
+                <ChannelHead row={row} />
+              </button>
+              <ChannelDetail row={row} file={standing.file} service={service} mentionable={mentionable} folded />
+            </Stack>
+          </div>
+        ) : (
+          <button
+            key={row.destination}
+            type="button"
+            aria-expanded={false}
+            onClick={() => setOpen(row.destination)}
+            style={{ ...box, display: 'flex', width: '100%', alignItems: 'center', gap: 8, padding: '8px 12px', textAlign: 'left', cursor: 'pointer', color: 'inherit', font: 'inherit' }}
+          >
+            <span style={{ color: 'var(--color-faint)' }}>
+              <Chevron open={false} />
+            </span>
+            <span style={{ minWidth: 0, flex: 1 }}>
+              <Text weight="strong" block>
+                {row.channel_name || row.destination}
+              </Text>
+              <Text size="sm" tone="muted" block>
+                {row.at ? t('updatedWhen', { when: stamp(row.at, language) }) : (row.team_name ?? '')}
+              </Text>
+            </span>
+            <StateBadge state={row.state} />
+          </button>
+        ),
+      )}
     </Stack>
   );
 }
 
 export type SignIn = (props: { account: Account | null; reload: () => void }) => JSX.Element;
 
-function MentionDefaults({ channels, canMention }: { channels: number; canMention: boolean }): JSX.Element | null {
+function MentionDefaults({ channels, account }: { channels: number; account: Account | null }): JSX.Element {
   const host = usePluginHost();
   const hostRef = useHostRef(host);
   const { t } = host;
   const [chosen, setChosen] = useState<Mention[] | null>(null);
+  // saves in flight, so the last one to finish says when they are all done
+  const [saving, setSaving] = useState(0);
   useEffect(() => {
     hostRef.current.get<{ default_mentions: Mention[] }>('options').then(
       (options) => setChosen(options.default_mentions),
       (cause) => hostRef.current.toast(t('failed'), 'error', reason(cause)),
     );
   }, [hostRef, t]);
-  if (!chosen) return null;
   const save = (next: Mention[]): void => {
     setChosen(next);
-    host.post('options', { name: 'default_mentions', value: next }).catch((cause: unknown) => host.toast(t('failed'), 'error', reason(cause)));
+    setSaving((count) => count + 1);
+    host
+      .post('options', { name: 'default_mentions', value: next })
+      .catch((cause: unknown) => host.toast(t('failed'), 'error', reason(cause)))
+      .finally(() => setSaving((count) => count - 1));
   };
+  const canMention = account?.can_mention === true;
   return (
     <Card>
-      <SettingsHead>{t('defaultMentions')}</SettingsHead>
+      <Row justify="between">
+        <SettingsHead>{t('defaultMentions')}</SettingsHead>
+        <div role="status" aria-live="polite">
+          {saving > 0 && (
+            <Text size="sm" tone="muted">
+              {t('saving')}
+            </Text>
+          )}
+        </div>
+      </Row>
       <Text size="sm" tone="muted" block>
         {t('defaultMentionsHint')}
       </Text>
-      {canMention && channels > 0 ? (
-        <MentionPicker chosen={chosen} onChange={save} onProblem={(cause) => host.toast(t('failed'), 'error', reason(cause))} />
+      {chosen === null ? (
+        <SkeletonBar height={32} />
+      ) : canMention && channels > 0 ? (
+        <MentionPicker chosen={chosen} onChange={save} editing={account?.can_edit === true} />
       ) : (
         <Text size="sm" tone="faint" block>
           {t(canMention ? 'defaultMentionsNoChannel' : 'defaultMentionsSignIn')}
@@ -599,26 +1023,28 @@ function PublishSettings({ SignIn, linkNamesChannel, mentionable }: { SignIn: Si
   const [state, setState] = useState<State | null>(null);
   const [name, setName] = useState('');
   const [link, setLink] = useState('');
-  const [busy, setBusy] = useState(false);
+  // what is under way: `add`, or the channel being removed
+  const [working, setWorking] = useState<{ adding: true } | { removing: string } | null>(null);
   const load = useCallback(() => {
     hostRef.current.get<State>('state').then(setState, (cause) => hostRef.current.toast(t('failed'), 'error', reason(cause)));
   }, [hostRef, t]);
   useEffect(load, [load]);
   usePluginEvent('changed', load);
 
-  const act = async (work: () => Promise<unknown>): Promise<void> => {
-    setBusy(true);
+  const act = async (doing: { adding: true } | { removing: string }, work: () => Promise<unknown>): Promise<void> => {
+    setWorking(doing);
     try {
       await work();
     } catch (cause) {
       host.toast(t('failed'), 'error', reason(cause));
     } finally {
-      setBusy(false);
+      setWorking(null);
     }
   };
 
   if (!state) return <SkeletonBar height={120} />;
   const { account, destinations } = state;
+  const adding = working !== null && 'adding' in working;
   return (
     <Stack gap="lg">
       <SignIn account={account} reload={load} />
@@ -627,35 +1053,38 @@ function PublishSettings({ SignIn, linkNamesChannel, mentionable }: { SignIn: Si
         <Text size="sm" tone="muted" block>
           {t('channelsHint')}
         </Text>
-        {account?.can_name_teams === false && destinations.some((destination) => !destination.team_name) && (
-          <Text size="sm" tone="muted" block>
-            {t('teamNamesSignIn')}
-          </Text>
-        )}
         {destinations.length === 0 && (
           <Text size="sm" tone="faint" block>
             {t('noChannelsYet')}
           </Text>
         )}
-        {destinations.map((destination) => (
-          <SettingRow
-            key={destination.name}
-            label={channelLabel(destination)}
-            control={
-              <Button
-                disabled={busy}
-                onClick={() =>
-                  void act(async () => {
-                    if (await host.dialog.confirm(t('removeConfirm', { name: channelLabel(destination) }), { danger: true, ok: t('remove') })) await host.post('disconnect', { name: destination.name });
-                    load();
-                  })
-                }
-              >
-                {t('remove')}
-              </Button>
-            }
-          />
-        ))}
+        {destinations.map((destination) => {
+          const removing = working !== null && 'removing' in working && working.removing === destination.name;
+          return (
+            <SettingRow
+              key={destination.name}
+              label={channelLabel(destination)}
+              {...(state.naming_teams && !destination.team_name ? { hint: t('teamLookingUp') } : {})}
+              control={
+                <Button
+                  disabled={working !== null}
+                  aria-busy={removing}
+                  onClick={() =>
+                    void host.dialog.confirm(t('removeConfirm', { name: channelLabel(destination) }), { danger: true, ok: t('remove') }).then((sure) => {
+                      if (!sure) return;
+                      return act({ removing: destination.name }, async () => {
+                        await host.post('disconnect', { name: destination.name });
+                        load();
+                      });
+                    })
+                  }
+                >
+                  {removing ? t('removing') : t('remove')}
+                </Button>
+              }
+            />
+          );
+        })}
         <SettingRow
           label={t('link')}
           hint={t('linkHint')}
@@ -673,9 +1102,10 @@ function PublishSettings({ SignIn, linkNamesChannel, mentionable }: { SignIn: Si
           <Button
             variant="primary"
             data-testid="publish-add"
-            disabled={busy || link.trim() === ''}
+            disabled={working !== null || link.trim() === ''}
+            aria-busy={adding}
             onClick={() =>
-              void act(async () => {
+              void act({ adding: true }, async () => {
                 await host.post('connect', { name, link });
                 setName('');
                 setLink('');
@@ -683,11 +1113,11 @@ function PublishSettings({ SignIn, linkNamesChannel, mentionable }: { SignIn: Si
               })
             }
           >
-            {t('add')}
+            {adding ? t('adding') : t('add')}
           </Button>
         </Row>
       </Card>
-      {mentionable && <MentionDefaults channels={destinations.length} canMention={account?.can_mention === true} />}
+      {mentionable && <MentionDefaults channels={destinations.length} account={account} />}
       <ReplySettings />
     </Stack>
   );
@@ -718,7 +1148,7 @@ export function publishPage({ name, service, strings, SignIn, Icon, MessagePrevi
       pt: { ...PUBLISH_STRINGS.pt, ...strings.pt },
     },
     // the host keys a view by its name across every plugin, so this one carries the plugin's
-    views: [{ sector: 'auxiliary', name: `${name}-published`, title: service, icon: Icon, render: () => <PublishedView service={service} />, when: publishable }],
+    views: [{ sector: 'auxiliary', name: `${name}-published`, title: service, icon: Icon, render: () => <PublishedView service={service} mentionable={mentionable} />, when: publishable }],
     commands: [
       {
         id: 'publish',

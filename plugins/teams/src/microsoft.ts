@@ -58,6 +58,8 @@ export const canMention = (scopes: string[]): boolean => has(scopes, PEOPLE);
 export const canMentionTags = (scopes: string[]): boolean => has(scopes, TAGS);
 export const canNameTeams = (scopes: string[]): boolean => has(scopes, TEAM_NAMES);
 export const permissionsFor = (edit: boolean): string[] => (edit ? [SEND, PEOPLE, TEAM_NAMES, EDIT, TAGS] : [SEND, PEOPLE, TEAM_NAMES]);
+// What a sign-in lacks of its own level: one made by an older version, before a permission was asked for, or one Microsoft granted less.
+export const missingPermissions = (scopes: string[]): string[] => permissionsFor(canEdit(scopes)).filter((wanted) => !has(scopes, wanted));
 const scopeParam = (scopes: string[]): string => [...scopes.map((scope) => `https://graph.microsoft.com/${shortScope(scope)}`), 'offline_access', 'openid', 'profile'].join(' ');
 
 export function adminConsentAddress(tenant: string, clientId: string, permissions: string[]): string {
@@ -337,10 +339,16 @@ export interface Channel {
 
 export type Mention = { kind: 'person' | 'tag' | 'channel'; id: string; name: string; scope?: string };
 
+export interface Found {
+  mentions: Mention[];
+  tags: 'ok' | 'unavailable' | 'failed';
+  tags_error?: string;
+}
+
 export interface Graph {
   post(channel: Channel, html: string, mentions?: Mention[]): Promise<{ id: string; url: string | null }>;
   edit(channel: Channel, message: string, html: string, mentions?: Mention[]): Promise<void>;
-  search(channel: Channel, channelName: string, query: string, withTags: boolean): Promise<Mention[]>;
+  search(channel: Channel, channelName: string, query: string, withTags: boolean): Promise<Found>;
   reply(channel: Channel, message: string, html: string): Promise<void>;
   teamName(team: string): Promise<string>;
 }
@@ -413,21 +421,30 @@ export function graph(accessToken: string, wait: (ms: number) => Promise<void> =
     },
     search: async (channel, channelName, query, withTags) => {
       const wanted = query.trim().toLowerCase();
-      if (!wanted) return [];
+      if (!wanted) return { mentions: [], tags: withTags ? 'ok' : 'unavailable' };
       const search = wanted.replace(/["\\]/g, '');
+      // the tags failing leaves the people found: they are asked for apart, and only the people's failure fails the search
+      let tagsError: string | null = null;
       const [tags, people] = await Promise.all([
-        withTags ? send('GET', `/teams/${encodeURIComponent(channel.team)}/tags`) : Promise.resolve({}),
+        withTags
+          ? send('GET', `/teams/${encodeURIComponent(channel.team)}/tags`).catch((cause: unknown): Record<string, unknown> => {
+              tagsError = cause instanceof Error ? cause.message : String(cause);
+              return {};
+            })
+          : Promise.resolve({}),
         send('GET', `/users?$search=${encodeURIComponent(`"displayName:${search}" OR "mail:${search}"`)}&$select=id,displayName,mail&$top=8`, undefined, [], { consistencylevel: 'eventual' }),
       ]);
       const list = (held: Record<string, unknown>): Array<Record<string, unknown>> => (Array.isArray(held['value']) ? (held['value'] as Array<Record<string, unknown>>) : []);
       const here: Mention[] = channelName.toLowerCase().includes(wanted) || 'channel'.includes(wanted) ? [{ kind: 'channel', id: channel.channel, name: channelName || 'Channel' }] : [];
-      return [
+      const mentions = [
         ...here,
         ...list(tags)
           .filter((tag) => String(tag['displayName'] ?? '').toLowerCase().includes(wanted))
           .map((tag): Mention => ({ kind: 'tag', id: String(tag['id']), name: String(tag['displayName']), scope: channel.team })),
         ...list(people).map((person): Mention => ({ kind: 'person', id: String(person['id']), name: String(person['displayName']) })),
       ];
+      if (tagsError !== null) return { mentions, tags: 'failed', tags_error: tagsError };
+      return { mentions, tags: withTags ? 'ok' : 'unavailable' };
     },
     reply: async (channel, message, html) => {
       await send('POST', `${channelPath(channel)}/${encodeURIComponent(message)}/replies`, html);

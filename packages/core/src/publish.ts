@@ -7,8 +7,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Host } from 'eidosmd/plugin';
+import type { Token } from 'marked';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { changeBetween, replyLines, worthReplying } from './change.ts';
+import { nothingVisible, templateDefaults, templateText, withoutDefaults, type Skipped, type TemplateBlueprint } from './defaults.ts';
 import { ProviderError } from './errors.ts';
 import { digest, parse, plainText, propertiesOf, type Parsed, type Property } from './render.ts';
 
@@ -42,6 +44,16 @@ export interface Account {
   can_mention?: boolean;
   // false when this sign-in predates the permission a team's name takes
   can_name_teams?: boolean;
+  // false when this sign-in cannot search a team's tags: a plain one never can, since tags take an administrator
+  can_mention_tags?: boolean;
+}
+
+// Who a search found, and whether a team's tags could be part of it: `unavailable` when
+// this sign-in cannot ask for them, `failed` when asking did not work, which leaves the people found.
+export interface MentionSearch {
+  mentions: Mention[];
+  tags: 'ok' | 'unavailable' | 'failed';
+  tags_error?: string;
 }
 
 export interface Sender {
@@ -78,7 +90,9 @@ export interface Provider {
   signIn: string;
   // a person posts as themselves, so a refused edit may be someone else's message
   // who can be mentioned, found by what a person types; a service that cannot mention leaves this out
-  searchMentions?(destination: Destination, query: string): Promise<Mention[]>;
+  searchMentions?(destination: Destination, query: string): Promise<MentionSearch>;
+  // asks once, in the background, for the permissions a sign-in made by an older version lacks
+  upgradeSignIn?(): Promise<void>;
   // whether a mention means anything in this channel: a team's tag does only in that team
   mentionFits?(destination: Destination, mention: Mention): boolean;
   postsAsPerson: boolean;
@@ -97,6 +111,11 @@ export interface Sent {
   by: string;
   mentions?: Mention[];
   properties?: string[];
+  // when this message was first posted, and by whom; absent on a record an older version wrote, which kept only the latest
+  posted_at?: string;
+  posted_by?: string;
+  // the updates posted in its thread; absent where an older version wrote the record, so the count is not known
+  replies?: number;
 }
 
 type Published = Record<string, Record<string, Sent>>;
@@ -110,6 +129,12 @@ export interface OpenFile {
   message: string;
   plain: string;
   properties: Property[];
+  // the sections left out because they still hold only their template's text, or nothing
+  skipped: Skipped[];
+  // something was left out and nothing a reader would see is left: there is nothing to send
+  only_defaults: boolean;
+  // what the message is drawn from, once what is left out is gone
+  tokens: Token[];
 }
 
 export type Action = 'post' | 'edit' | 'repost' | 'none' | 'refused';
@@ -127,6 +152,8 @@ export interface Plan {
   // an edit too small to reply on its own: what the reply would say, for a person to choose to post
   reply_offered?: string[];
   url: string | null;
+  // the headings left out of the message, still as their template has them or empty
+  skipped: string[];
   // whether an account is signed in to send it; each surface says how to sign in in its own words
   signed_in: boolean;
   // who posted the message, when sending would duplicate it, which the person confirms with `takeOver`
@@ -187,6 +214,9 @@ const readPublishedText = (text: string | null): Published => {
 };
 const writePublishedText = (files: Published): string => `# What was published where, written by this plugin; never edit it.\n${stringifyYaml({ files }, { lineWidth: 0 })}`;
 
+// What a message last held, as it was sent: plain text, never markup. Null where the record's text cannot be read.
+export const sentText = (sent: Sent): string | null => unpackText(sent.text);
+
 export function readPublished(host: Host): Published {
   const file = publishedFile(host);
   return existsSync(file) ? readPublishedText(readFileSync(file, 'utf8')) : {};
@@ -238,6 +268,14 @@ export function destinationNamed(host: Host, provider: Provider, name: string): 
   throw new ProviderError(`There is no destination called ${name}. ${names.length > 0 ? `This root has: ${names.join(', ')}.` : `Add one with \`eidos ${provider.command} connect\`.`}`, null);
 }
 
+// The message and the text a change is measured against, both from the same tokens:
+// what is left once the sections still as their template has them, or empty, are out.
+function drawn(provider: Provider, parsed: Parsed, template: string | null): Pick<OpenFile, 'title' | 'message' | 'plain' | 'skipped' | 'only_defaults' | 'tokens'> {
+  const kept = withoutDefaults(parsed.tokens, template === null ? null : templateDefaults(template, parsed.title));
+  const shown: Parsed = { ...parsed, tokens: kept.tokens };
+  return { title: parsed.title, message: provider.render(shown), plain: plainText(shown), skipped: kept.skipped, only_defaults: kept.removed && nothingVisible(kept.tokens), tokens: kept.tokens };
+}
+
 // A blueprint by its id or path, or a top-level doc by its path: nothing else publishes.
 export function openFile(host: Host, provider: Provider, ref: string, chosen: string[] = []): OpenFile {
   const context = host.context();
@@ -249,7 +287,8 @@ export function openFile(host: Host, provider: Provider, ref: string, chosen: st
     const title = blueprint.properties?.['title'];
     const source = readFileSync(blueprint.path, 'utf8');
     const parsed = parse(source, blueprint.stem, typeof title === 'string' ? title : undefined, chosen);
-    return { key: typeof id === 'string' && id ? id : blueprint.rel, rel: blueprint.rel, title: parsed.title, kind: 'blueprint', properties: propertiesOf(source), message: provider.render(parsed), plain: plainText(parsed) };
+    const template = templateText(context.framework.root, blueprint as unknown as TemplateBlueprint);
+    return { key: typeof id === 'string' && id ? id : blueprint.rel, rel: blueprint.rel, kind: 'blueprint', properties: propertiesOf(source), ...drawn(provider, parsed, template) };
   }
   // a top-level doc is declared relative to the framework document, and kept under its path from the root
   const inRoot = path.resolve(context.root, ref);
@@ -260,7 +299,7 @@ export function openFile(host: Host, provider: Provider, ref: string, chosen: st
     if (!existsSync(file)) throw new ProviderError(`The top-level doc ${rel} is declared and has no file yet.`, null);
     const source = readFileSync(file, 'utf8');
     const parsed = parse(source, path.basename(file, '.md'), doc.title, chosen);
-    return { key: rel, rel, title: parsed.title, kind: 'doc', properties: propertiesOf(source), message: provider.render(parsed), plain: plainText(parsed) };
+    return { key: rel, rel, kind: 'doc', properties: propertiesOf(source), ...drawn(provider, parsed, null) };
   }
   throw new ProviderError(`${ref} is not a blueprint or a top-level doc of this root. Only those publish.`, null);
 }
@@ -283,7 +322,8 @@ export function planFor(host: Host, provider: Provider, ref: string, name: strin
   const chosen = firstPost ? (options.properties ?? destination.properties ?? []) : (sent.properties ?? []);
   const file = openFile(host, provider, ref, chosen);
   const size = sizeOf(provider, file.message);
-  const base = { file: file.key, title: file.title, destination: destination.name, message: file.message, size, limit: provider.limit, reply: null, url: sent?.url ?? null, signed_in: provider.account() !== null };
+  const base = { file: file.key, title: file.title, destination: destination.name, message: file.message, size, limit: provider.limit, reply: null, url: sent?.url ?? null, skipped: file.skipped.map((held) => held.heading), signed_in: provider.account() !== null };
+  if (file.only_defaults) return { ...base, action: 'refused', reason: "Every section still holds only its template's text, or nothing, so nothing is sent. Write in the file first." };
   if (size > provider.limit) {
     const count = (value: number): string => `${value.toLocaleString('en-US')} ${provider.limitUnit}`;
     return { ...base, action: 'refused', reason: `The message is ${count(size)} and ${provider.service} allows ${count(provider.limit)}, so nothing is sent. Shorten the file.` };
@@ -343,9 +383,14 @@ export async function carryOut(host: Host, provider: Provider, ref: string, name
     throw cause instanceof ProviderError ? failure(plan, cause) : cause;
   }
   const by = host.actingUser()?.alias ?? provider.account()?.name ?? '';
-  const keep = async (id: string, url: string | null): Promise<void> => {
-    await record(host, file.key, destination.name, { message_id: id, channel: destination.key, url, digest: digest(file.message), text: packText(file.plain), at: new Date().toISOString(), by, ...(mentions.length > 0 ? { mentions } : {}), ...(properties.length > 0 ? { properties } : {}) });
+  // A new message starts its own history; an edit carries the message's, where the record has it.
+  const keep = async (id: string, url: string | null, carried: Pick<Sent, 'posted_at' | 'posted_by' | 'replies'> | 'new'): Promise<Sent> => {
+    const at = new Date().toISOString();
+    const history = carried === 'new' ? { posted_at: at, posted_by: by, replies: 0 } : carried;
+    const kept: Sent = { message_id: id, channel: destination.key, url, digest: digest(file.message), text: packText(file.plain), at, by, ...(mentions.length > 0 ? { mentions } : {}), ...(properties.length > 0 ? { properties } : {}), ...history };
+    await record(host, file.key, destination.name, kept);
     host.emit('changed', { file: file.key, destination: destination.name });
+    return kept;
   };
   const postNew = async (outcome: 'posted' | 'reposted' | 'replaced', reason: string): Promise<Done> => {
     let posted;
@@ -354,7 +399,7 @@ export async function carryOut(host: Host, provider: Provider, ref: string, name
     } catch (cause) {
       throw failure(plan, cause);
     }
-    await keep(posted.id, posted.url);
+    await keep(posted.id, posted.url, 'new');
     if (firstPost && options.properties) {
       const held = destinations(host).map((entry) => (entry.name === destination.name ? { ...entry, properties } : entry));
       await host.settings().set('destinations', held);
@@ -372,15 +417,24 @@ export async function carryOut(host: Host, provider: Provider, ref: string, name
     const someoneElse = provider.postsAsPerson && status === 403 && message.by && message.by !== by ? ` The message was posted by ${message.by}; only they may be able to edit it.` : '';
     throw failure(plan, cause, someoneElse);
   }
-  await keep(message.message_id, message.url);
+  const kept = await keep(message.message_id, message.url, {
+    ...(message.posted_at ? { posted_at: message.posted_at } : {}),
+    ...(message.posted_by ? { posted_by: message.posted_by } : {}),
+    ...(typeof message.replies === 'number' ? { replies: message.replies } : {}),
+  });
   const edited: Done = { ...done, outcome: 'edited', message_id: message.message_id, url: message.url, replied: false };
   if (plan.reply === null) return edited;
   try {
     await sender.reply(destination, message.message_id, provider.renderReply(plan.reply));
-    return { ...edited, replied: true };
   } catch (cause) {
     return { ...edited, reply_error: cause instanceof Error ? cause.message : String(cause) };
   }
+  // counted only where the record already knew how many there were
+  if (typeof kept.replies === 'number') {
+    await record(host, file.key, destination.name, { ...kept, replies: kept.replies + 1 });
+    host.emit('changed', { file: file.key, destination: destination.name });
+  }
+  return { ...edited, replied: true };
 }
 
 // From the root alone (REQ9): no request, no sign-in.

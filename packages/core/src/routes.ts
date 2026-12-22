@@ -29,8 +29,9 @@ export function mountPublish(host: AppHost, api: PublishApi): void {
   host.route('GET', 'state', () =>
     answer(() => {
       // in the background: the page draws now and redraws when a name arrives
+      const naming = api.namingTeams();
       void api.fillTeamNames();
-      return { destinations: api.destinations(), account: api.account() };
+      return { destinations: api.destinations(), account: api.account(), naming_teams: naming };
     }),
   );
   host.route('GET', 'standing', (request) => answer(() => api.standing(request.query.get('file') ?? '')));

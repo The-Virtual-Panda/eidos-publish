@@ -37,7 +37,7 @@ In Slack, choose **Copy link** on the channel. Back in Eidos MD, paste it into *
 
 ### Publish a file
 
-Open a blueprint or a top-level doc and look at the **Slack** tab in the right sidebar. It lists each channel with where this file stands there: **Not published**, **Current**, or **Changed**. **Publish now** opens the Publish dialog for that channel, and **Open in Slack** takes you to the message. **Publish…** in the command palette opens the same dialog.
+Open a blueprint or a top-level doc and look at the **Slack** tab in the right sidebar. Each channel shows whether this file is **Up to date**, **Changed**, or **Not published** there, with **Publish** or **Publish update** to open the Publish dialog for it and **Open in Slack** to go to the message. Below that: when the message was posted and by whom, when it was last updated, which properties it shares, the updates posted in its thread, what changed since the last publish, the message as it was last sent, and the sections left out because they still hold only template text. With several channels each folds to one line, and the one that changed opens first. **Publish…** in the command palette opens the same dialog.
 
 ![A blueprint open with the Slack tab in the right sidebar: product-updates marked Current with Open in Slack, and field-ops marked Changed with Publish now and Open in Slack](/plugins/slack/media/published-view.webp)
 

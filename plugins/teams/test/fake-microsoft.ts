@@ -32,6 +32,10 @@ export interface FakeMicrosoft {
   lookups: string[];
   // how many replies to refuse next, whatever else succeeds
   failReplies: number;
+  // the permissions nobody consented to: a refresh asking for one is refused, as Entra refuses it (AADSTS65001)
+  refuseScopes: string[];
+  // how many tag lookups to fail next
+  failTags: number;
   close(): Promise<void>;
 }
 
@@ -50,6 +54,8 @@ export async function startFakeMicrosoft(port = 0): Promise<FakeMicrosoft> {
     forms: [],
     lookups: [],
     failReplies: 0,
+    refuseScopes: [],
+    failTags: 0,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
   let next = 1;
@@ -89,6 +95,8 @@ export async function startFakeMicrosoft(port = 0): Promise<FakeMicrosoft> {
             .digest('base64url');
           if (form['code'] !== 'fake-auth-code' || form['redirect_uri'] !== asked?.['redirect_uri'] || proved !== asked?.['code_challenge']) return send(response, 400, { error: 'invalid_grant', error_description: 'AADSTS70008: the code does not prove out' });
         }
+        if (form['grant_type'] === 'refresh_token' && state.refuseScopes.some((refused) => (form['scope'] ?? '').includes(refused)))
+          return send(response, 400, { error: 'invalid_grant', error_description: 'AADSTS65001: The user or administrator has not consented to use the application.' });
         const answer = form['grant_type']?.endsWith('device_code') ? state.pollAnswers.shift() : undefined;
         if (answer) return send(response, answer.status, answer.body);
         const scope = (form['scope'] ?? [...state.forms].reverse().find((held) => held['scope'])?.['scope'] ?? '')
@@ -104,6 +112,10 @@ export async function startFakeMicrosoft(port = 0): Promise<FakeMicrosoft> {
         state.teamLookups.push(team[1]!);
         const named = state.teams.get(team[1]!);
         return named ? send(response, 200, { displayName: named }) : send(response, 404, { error: { message: 'no such team' } });
+      }
+      if (request.method === 'GET' && url.pathname.endsWith('/tags') && state.failTags > 0) {
+        state.failTags -= 1;
+        return send(response, 403, { error: { message: 'Missing scope permissions on the request.' } });
       }
       if (request.method === 'GET' && url.pathname.endsWith('/tags')) return send(response, 200, { value: [{ id: 'tag-1', displayName: 'Project Managers' }, { id: 'tag-2', displayName: 'Designers' }] });
       if (request.method === 'GET' && url.pathname.endsWith('/users')) {

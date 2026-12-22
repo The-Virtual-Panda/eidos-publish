@@ -2,6 +2,9 @@
 // publish, and status. A plugin adds its own `login`, since signing in is where the
 // services differ.
 import type { Host } from 'eidosmd/plugin';
+import type { Tokens } from 'marked';
+import { changeBetween, type Change } from './change.ts';
+import type { Skipped } from './defaults.ts';
 import { ProviderError } from './errors.ts';
 import { channelLabel } from './label.ts';
 import { confirm } from './prompt.ts';
@@ -14,22 +17,82 @@ import {
   planFor,
   readPublished,
   registerIdChange,
+  sentText,
   statusRows,
   type Account,
   type Destination,
   type Done,
   type Mention,
+  type MentionSearch,
   type Plan,
   type PlanOptions,
   type Provider,
   type StatusRow,
 } from './publish.ts';
 
+// One channel as the sidebar shows it, from the root and this machine alone: no request.
+export interface StandingRow {
+  destination: string;
+  label: string;
+  channel_name: string;
+  team_name: string | null;
+  state: 'current' | 'changed' | 'unpublished';
+  url: string | null;
+  // the latest publish
+  at: string | null;
+  by: string | null;
+  // the first post of the message and its author; null on a record an older version wrote
+  posted_at: string | null;
+  posted_by: string | null;
+  // updates posted in its thread; null where the count is not known
+  replies: number | null;
+  // who it mentioned, or for a file not published here yet, who a first post would mention
+  mentions: Mention[];
+  // the labels of the properties it shares, or would share
+  shared: string[];
+  // someone else posted the message, so a change takes a second one
+  posted_by_other: string | null;
+  // what changed since the last publish, said as the thread's reply says it
+  since: { added: string[]; edited: string[]; removed: string[] } | null;
+  // the message as last sent, plain text
+  sent_text: string | null;
+  // for a file not published here yet, the sections that will be sent
+  sections: string[];
+  // the sections left out, still as their template has them or empty
+  skipped: Skipped[];
+}
+
 export interface FileStanding {
   file: string;
   title: string;
-  rows: Array<{ destination: string; state: 'current' | 'changed' | 'unpublished'; url: string | null; at: string | null; by: string | null }>;
+  rows: StandingRow[];
 }
+
+// A change as Added, Edited, and Removed lines, each item under its section as the reply names it.
+export function sinceLines(change: Change): { added: string[]; edited: string[]; removed: string[] } {
+  const under = (pick: (items: Change['items'][number]) => string[]): string[] => change.items.flatMap((items) => pick(items).map((item) => (items.section ? `${items.section}: ${item}` : item)));
+  return {
+    added: [...change.sections_added, ...under((items) => items.added)],
+    removed: [...change.sections_removed, ...under((items) => items.removed)],
+    edited: [
+      ...change.properties_changed,
+      ...change.sections_changed.flatMap((section) => {
+        const items = change.items.find((held) => held.section === section);
+        // a section whose items say what changed is said by them; one whose words changed otherwise is named
+        if (items) return items.edited.map((item) => `${section}: ${item}`);
+        return [section];
+      }),
+    ],
+  };
+}
+
+// The sections a message holds, by their outermost headings below the title.
+const sectionsOf = (tokens: ReturnType<typeof openFile>['tokens']): string[] => {
+  const headings = tokens.filter((token): token is Tokens.Heading => token.type === 'heading' && (token as Tokens.Heading).depth >= 2);
+  const top = Math.min(...headings.map((heading) => heading.depth));
+  return headings.filter((heading) => heading.depth === top).map((heading) => heading.text.trim());
+};
+const labelFor = (properties: ReturnType<typeof openFile>['properties'], name: string): string => properties.find((property) => property.name === name)?.label ?? name.charAt(0).toUpperCase() + name.slice(1).replace(/[_-]+/g, ' ');
 
 export interface PublishOptions {
   reply: boolean;
@@ -44,11 +107,13 @@ export interface PublishApi {
   connect(name: string | undefined, link: string): Promise<Destination>;
   // looks up the team of each channel saved without one; never fails, since a channel works without it
   fillTeamNames(): Promise<void>;
+  // whether a channel's team is still to be looked up with this sign-in, which the page shows as under way
+  namingTeams(): boolean;
   disconnect(name: string): Promise<void>;
   // what the plugin's page draws itself, in words
   // who a message could mention, for the page's picker
   // with no channel named, across every channel, for the project's default
-  searchMentions(destination: string | undefined, query: string): Promise<Mention[]>;
+  searchMentions(destination: string | undefined, query: string): Promise<MentionSearch>;
   options(): PublishOptions;
   setOption(name: string, value: unknown): Promise<PublishOptions>;
   logout(): boolean;
@@ -99,20 +164,35 @@ const slugged = (words: string): string =>
     .replace(/^-+|-+$/g, '');
 
 export function publishApi(host: Host, provider: Provider): PublishApi {
-  // the channels already asked about, so a team that cannot be found is not asked for again every time the page loads
+  // the channels already asked about, so a team that cannot be found is not asked for again every time the page loads;
+  // asked again for the sign-in after another, which may see what this one could not
   const asked = new Set<string>();
+  let askedAs = '';
+  const askedNow = (): Set<string> => {
+    const as = JSON.stringify(provider.account());
+    if (as !== askedAs) {
+      asked.clear();
+      askedAs = as;
+    }
+    return asked;
+  };
+  const unnamed = (): Destination[] => destinations(host).filter((destination) => !destination.team_name && !askedNow().has(destination.key));
   let filling: Promise<void> | null = null;
   const fill = async (): Promise<void> => {
-    const missing = destinations(host).filter((destination) => !destination.team_name && !asked.has(destination.key));
+    // a sign-in made by an older version gets its one try at what it lacks, team names among them
+    await provider.upgradeSignIn?.().catch(() => undefined);
+    const missing = unnamed();
     if (missing.length === 0) return;
+    const looking = provider.account()?.can_name_teams === true;
     const names = await provider.teamNames?.(missing);
-    if (!names) return;
-    for (const destination of missing) asked.add(destination.key);
-    if (!missing.some((destination) => names[destination.key])) return;
-    // read again: the lookup took a while, and a channel may have been added or removed meanwhile
-    const next = destinations(host).map((destination) => (!destination.team_name && names[destination.key] ? { ...destination, team_name: names[destination.key] as string } : destination));
-    await host.settings().set('destinations', next);
-    host.emit('changed', {});
+    for (const destination of missing) askedNow().add(destination.key);
+    if (names && missing.some((destination) => names[destination.key])) {
+      // read again: the lookup took a while, and a channel may have been added or removed meanwhile
+      const next = destinations(host).map((destination) => (!destination.team_name && names[destination.key] ? { ...destination, team_name: names[destination.key] as string } : destination));
+      await host.settings().set('destinations', next);
+    }
+    // the page showed the lookup as under way, so it hears it ended, whatever it found
+    if (names || looking) host.emit('changed', {});
   };
   return {
     destinations: () => destinations(host),
@@ -143,6 +223,7 @@ export function publishApi(host: Host, provider: Provider): PublishApi {
       host.emit('changed', {});
       return destination;
     },
+    namingTeams: () => provider.account()?.can_name_teams === true && unnamed().length > 0,
     fillTeamNames: () => {
       filling ??= fill()
         .catch(() => undefined)
@@ -152,10 +233,13 @@ export function publishApi(host: Host, provider: Provider): PublishApi {
       return filling;
     },
     searchMentions: async (name, query) => {
-      if (!provider.searchMentions) return [];
+      if (!provider.searchMentions) return { mentions: [], tags: 'unavailable' };
       const channels = name ? [destinationNamed(host, provider, name)] : destinations(host);
       const found = await Promise.all(channels.map((channel) => provider.searchMentions!(channel, query)));
-      return [...new Map(found.flat().map((mention) => [`${mention.kind}:${mention.id}`, mention])).values()];
+      const mentions = [...new Map(found.flatMap((each) => each.mentions).map((mention) => [`${mention.kind}:${mention.id}`, mention])).values()];
+      const failed = found.find((each) => each.tags === 'failed');
+      if (failed) return { mentions, tags: 'failed', ...(failed.tags_error ? { tags_error: failed.tags_error } : {}) };
+      return { mentions, tags: found.some((each) => each.tags === 'unavailable') ? 'unavailable' : 'ok' };
     },
     options: () => optionsOf(host, provider),
     setOption: async (name, value) => {
@@ -188,11 +272,49 @@ export function publishApi(host: Host, provider: Provider): PublishApi {
     standing: (ref) => {
       const file = openFile(host, provider, ref);
       const held = readPublished(host)[file.key] ?? {};
-      const rows = destinations(host).map((destination) => {
+      const rows = destinations(host).map((destination): StandingRow => {
         const sent = held[destination.name];
-        if (!sent) return { destination: destination.name, label: channelLabel(destination), state: 'unpublished' as const, url: null, at: null, by: null };
+        const where = { destination: destination.name, label: channelLabel(destination), channel_name: destination.channel_name, team_name: destination.team_name ?? null, skipped: file.skipped };
+        if (!sent) {
+          const chosen = destination.properties ?? [];
+          const mentions = defaultMentions(host, provider).filter((mention) => provider.mentionFits?.(destination, mention) ?? true);
+          return {
+            ...where,
+            state: 'unpublished',
+            url: null,
+            at: null,
+            by: null,
+            posted_at: null,
+            posted_by: null,
+            replies: null,
+            mentions,
+            shared: chosen.filter((name) => file.properties.some((property) => property.name === name)).map((name) => labelFor(file.properties, name)),
+            posted_by_other: null,
+            since: null,
+            sent_text: null,
+            sections: sectionsOf(file.tokens),
+          };
+        }
         const plan = planFor(host, provider, file.key, destination.name);
-        return { destination: destination.name, label: channelLabel(destination), state: plan.action === 'none' ? ('current' as const) : ('changed' as const), url: sent.url, at: sent.at, by: sent.by };
+        const before = sentText(sent);
+        const current = plan.action === 'none';
+        const now = current || before === null ? null : openFile(host, provider, file.key, sent.properties ?? []).plain;
+        return {
+          ...where,
+          state: current ? 'current' : 'changed',
+          url: sent.url,
+          at: sent.at,
+          by: sent.by,
+          posted_at: sent.posted_at ?? null,
+          posted_by: sent.posted_by ?? null,
+          replies: typeof sent.replies === 'number' ? sent.replies : null,
+          mentions: sent.mentions ?? [],
+          shared: (sent.properties ?? []).map((name) => labelFor(file.properties, name)),
+          posted_by_other: plan.posted_by_other ?? null,
+          since: before === null || now === null ? null : sinceLines(changeBetween(before, now)),
+          sent_text: before,
+          sections: [],
+        };
       });
       return { file: file.key, title: file.title, rows };
     },
@@ -204,8 +326,14 @@ async function resolveMentions(api: PublishApi, destination: string, names: stri
   const found: Mention[] = [];
   for (const given of names) {
     const name = given.replace(/^@/, '').trim().toLowerCase();
-    const matches = (await api.searchMentions(destination, name)).filter((mention) => mention.name.toLowerCase() === name);
-    if (matches.length !== 1) throw new ProviderError(matches.length === 0 ? `Nobody called ${given} can be mentioned here, so nothing was sent.` : `More than one ${given} can be mentioned here, so nothing was sent.`, null);
+    const search = await api.searchMentions(destination, name);
+    const matches = search.mentions.filter((mention) => mention.name.toLowerCase() === name);
+    if (matches.length === 0) {
+      // a tag that could not be looked for is not a tag that is not there
+      const tags = search.tags === 'failed' ? `, and the team's tags could not be read${search.tags_error ? ` (${search.tags_error})` : ''}` : search.tags === 'unavailable' ? ', and this sign-in cannot search tags' : '';
+      throw new ProviderError(`Nobody called ${given} can be mentioned here${tags}, so nothing was sent.`, null);
+    }
+    if (matches.length > 1) throw new ProviderError(`More than one ${given} can be mentioned here, so nothing was sent.`, null);
     found.push(matches[0]!);
   }
   return found;
@@ -336,6 +464,7 @@ export function registerPublish(host: Host, provider: Provider, api: PublishApi)
               print(
                 `${plan.action === 'none' ? 'Nothing to send' : plan.action === 'refused' ? 'Refused' : `Would ${plan.action === 'repost' ? 'post a new message' : plan.action}`}: ${plan.title} to ${plan.destination}. ${plan.reason}`,
               );
+              if (plan.skipped.length > 0 && plan.action !== 'refused') print(`Left out, still as the template has them or empty: ${plan.skipped.join(', ')}.`);
               if (!plan.signed_in && plan.action !== 'none' && plan.action !== 'refused') print(provider.signIn);
               if (plan.action !== 'none' && plan.action !== 'refused') print(`\n${plan.message}`);
               if (plan.reply) print(`\nWould reply in the thread:\n${plan.reply.map((line) => `  ${line}`).join('\n')}`);

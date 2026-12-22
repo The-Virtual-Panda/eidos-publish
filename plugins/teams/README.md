@@ -49,7 +49,7 @@ When a person's sign-in is refused, Eidos MD shows them an address to send you. 
 
 ### Publish a file
 
-Open a blueprint or a top-level doc and look at the **Teams** tab in the right sidebar. It lists each channel with where this file stands there: **Not published**, **Current**, or **Changed**. **Publish now** opens the Publish dialog for that channel, and **Open in Teams** takes you to the message. **Publish…** in the command palette opens the same dialog.
+Open a blueprint or a top-level doc and look at the **Teams** tab in the right sidebar. Each channel shows whether this file is **Up to date**, **Changed**, or **Not published** there, with **Publish** or **Publish update** to open the Publish dialog for it and **Open in Teams** to go to the message. Below that: when the message was posted and by whom, when it was last updated, who it mentioned, which properties it shares, the updates posted in its thread, what changed since the last publish, the message as it was last sent, and the sections left out because they still hold only template text. With several channels each folds to one line, and the one that changed opens first. **Publish…** in the command palette opens the same dialog.
 
 ![A blueprint open with the Teams tab in the right sidebar: Wayfinder / Product Updates marked Changed with Publish now and Open in Teams, and Field Ops / Trail Reports marked Current](/plugins/teams/media/published-view.webp)
 
@@ -82,7 +82,8 @@ The **Publish to Teams** step publishes the file that started a run, or one you 
 - **The file is the source.** An edit made in Teams is overwritten by the next publish. A message deleted in Teams is replaced by a new one on the next publish.
 - **Taking things away leaves the messages.** Removing a channel, or a file from the project, leaves its messages in Teams.
 - **A tag stays in its team.** A team's tag is left out of a post to a channel in another team.
-- **Team names arrived later.** If you signed in before team names were shown, the channels read as just their names; sign out and sign in again to see Engineering / General rather than General.
+- **An older sign-in catches up.** A sign-in made before team names, mentions, or tags were asked for gets them on its own where you or your administrator already allowed them, and the channels then read Engineering / General rather than General. Where it cannot, the sign-in card names what does not work and offers **Update sign-in**, which signs in again at the same level without signing out.
+- **A section with nothing written is left out.** A section that still holds only its template's text, or nothing at all, is not sent, and a file with nothing else is not sent at all.
 
 ## Requirements
 

@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import { pluginSandbox, type PluginSandbox } from 'eidosmd/plugin-testing';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { ACCESS, REFRESH, REFRESH_ROTATED, startFakeMicrosoft, type FakeMicrosoft } from './fake-microsoft.ts';
 
 const LINK = 'https://teams.microsoft.com/l/channel/19%3Aabc%40thread.tacv2/General?groupId=11111111-2222-3333-4444-555555555555&tenantId=66666666-7777-8888-9999-000000000000';
@@ -54,6 +55,8 @@ beforeEach(() => {
   fake.graph.length = 0;
   fake.failNext.length = 0;
   fake.pollAnswers.length = 0;
+  fake.refuseScopes.length = 0;
+  fake.failTags = 0;
   writeDoc('# Overview\n\nFirst words.\n');
 });
 
@@ -93,13 +96,18 @@ test('a channel shows its team, looked up with the sign-in, and still adds witho
   assert.match(signedOut, /Sign in with `eidos teams login` to show which team/);
   assert.equal(await team('team-out'), undefined);
 
-  // a sign-in from before the permission: told to sign in again, and nothing is asked of Microsoft
+  // a sign-in from before the permission, which Microsoft will not extend: told to update it, at its own level
   await signIn(false);
   const held = JSON.parse(readFileSync(credentials(), 'utf8')) as { scopes: string[] };
   assert.ok(held.scopes.includes('Team.ReadBasic.All'));
   writeFileSync(credentials(), JSON.stringify({ ...held, scopes: held.scopes.filter((scope) => scope !== 'Team.ReadBasic.All') }));
-  assert.match(await ok(['connect', 'team-old', '--channel', link('team-old')]), /Sign in again with `eidos teams login`/);
+  fake.refuseScopes.push('Team.ReadBasic.All');
+  assert.match(await ok(['connect', 'team-old', '--channel', link('team-old')]), /Your sign-in cannot read team names\. Run `eidos teams login` to update your sign-in\./);
   assert.equal((await sandbox.route<{ account: { can_name_teams: boolean } }>('GET', 'state')).account.can_name_teams, false);
+  // the page's one try, in the background, is refused too
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal((await sandbox.route<{ account: { can_name_teams: boolean } }>('GET', 'state')).account.can_name_teams, false);
+  fake.refuseScopes.length = 0;
 
   // signing in again names the channels added without a team
   await signIn(false);
@@ -152,9 +160,10 @@ test('a first post mentions who was chosen, an edit keeps them, and a reply name
   await signIn(true);
   const name = await destination();
   writeDoc('# Overview\n\nFirst words.\n');
-  const found = await sandbox.route<Array<{ kind: string; id: string; name: string }>>('POST', 'mentions', { body: { destination: name, query: 'project' } });
-  assert.deepEqual(found, [{ kind: 'tag', id: 'tag-1', name: 'Project Managers', scope: '11111111-2222-3333-4444-555555555555' }]);
-  const people = await sandbox.route<Array<{ kind: string; name: string }>>('POST', 'mentions', { body: { destination: name, query: 'janelle' } });
+  const search = await sandbox.route<{ mentions: Array<{ kind: string; id: string; name: string }>; tags: string }>('POST', 'mentions', { body: { destination: name, query: 'project' } });
+  assert.deepEqual(search, { mentions: [{ kind: 'tag', id: 'tag-1', name: 'Project Managers', scope: '11111111-2222-3333-4444-555555555555' }], tags: 'ok' });
+  const found = search.mentions;
+  const people = (await sandbox.route<{ mentions: Array<{ kind: string; name: string }> }>('POST', 'mentions', { body: { destination: name, query: 'janelle' } })).mentions;
   assert.deepEqual(people.map((held) => held.name), ['Janelle Reyes']);
   assert.doesNotMatch(fake.lookups.join(), /no consistency level/);
   fake.graph.length = 0;
@@ -184,7 +193,7 @@ test('a first post mentions who was chosen, an edit keeps them, and a reply name
 test('a project default starts each first post, can be changed, and leaves out a tag of another team', async () => {
   await signIn(true);
   const name = await destination();
-  const [tag] = await sandbox.route<Array<{ kind: string; id: string; name: string; scope: string }>>('POST', 'mentions', { body: { query: 'project' } });
+  const [tag] = (await sandbox.route<{ mentions: Array<{ kind: string; id: string; name: string; scope: string }> }>('POST', 'mentions', { body: { query: 'project' } })).mentions;
   assert.equal(tag?.scope, '11111111-2222-3333-4444-555555555555');
   const person = { kind: 'person', id: 'user-1', name: 'Janelle Reyes' };
   await sandbox.route('POST', 'options', { body: { name: 'default_mentions', value: [tag, person] } });
@@ -208,12 +217,15 @@ test('a project default starts each first post, can be changed, and leaves out a
 test('a plain sign-in mentions people and the channel with no administrator, and tags come with the approval', async () => {
   await signIn(false);
   const name = await destination();
-  const found = await sandbox.route<Array<{ kind: string; name: string }>>('POST', 'mentions', { body: { destination: name, query: 'project' } });
-  assert.deepEqual(found, []);
-  const people = await sandbox.route<Array<{ kind: string; name: string }>>('POST', 'mentions', { body: { destination: name, query: 'janelle' } });
-  assert.deepEqual(people, [{ kind: 'person', id: 'user-1', name: 'Janelle Reyes' }]);
-  const channel = await sandbox.route<Array<{ kind: string; name: string }>>('POST', 'mentions', { body: { destination: name, query: 'general' } });
-  assert.equal(channel[0]?.kind, 'channel');
+  type Search = { mentions: Array<{ kind: string; name: string }>; tags: string };
+  const found = await sandbox.route<Search>('POST', 'mentions', { body: { destination: name, query: 'project' } });
+  assert.deepEqual(found, { mentions: [], tags: 'unavailable' }, 'a plain sign-in says tags cannot be searched, rather than finding none');
+  const people = await sandbox.route<Search>('POST', 'mentions', { body: { destination: name, query: 'janelle' } });
+  assert.deepEqual(people.mentions, [{ kind: 'person', id: 'user-1', name: 'Janelle Reyes' }]);
+  const channel = await sandbox.route<Search>('POST', 'mentions', { body: { destination: name, query: 'general' } });
+  assert.equal(channel.mentions[0]?.kind, 'channel');
+  const account = (await sandbox.route<{ account: { can_mention_tags: boolean } }>('GET', 'state')).account;
+  assert.equal(account.can_mention_tags, false);
 });
 
 test('a first post shares the properties chosen, and later edits keep sharing them', async () => {
@@ -694,4 +706,248 @@ test('the page starts a sign-in with the address alone in the answer, and a refu
   const poll = await sandbox.route<{ state: string; address: string }>('POST', 'login/poll');
   assert.equal(poll.state, 'refused');
   assert.match(poll.address, /adminconsent/);
+});
+
+// ---- what a message leaves out ------------------------------------------------------------
+
+const MEETING_TEMPLATE = '<!-- How to use this template. -->\n# {{title}}\n\n## Agenda\n\n_What the meeting covers._\n\n-\n\n## Recap\n\n_What happened._\n\n-\n';
+const content = (): string => fake.graph.filter((request) => !request.path.endsWith('/replies')).at(-1)?.body.body.content ?? '';
+
+test('a meeting whose sections still hold only its template text is refused, and a section a person fills in is sent', async () => {
+  await signIn(true);
+  const name = await destination();
+  for (const args of [
+    ['configure:collection', 'add', 'Meetings', '--unit', 'meeting', '--yes'],
+    ['configure:variant', 'add', 'meetings', 'standard', '--yes'],
+    ['configure:variant', 'set-default', 'meetings', 'standard', '--yes'],
+  ]) {
+    const result = await sandbox.run(args, { env });
+    assert.equal(result.status, 0, `${args.join(' ')}\n${result.stderr}${result.stdout}`);
+  }
+  const templates = path.join(sandbox.root, '.eidos/templates');
+  const template = readdirSync(templates).find((file) => /standard/.test(file));
+  assert.ok(template, readdirSync(templates).join(', '));
+  writeFileSync(path.join(templates, template), MEETING_TEMPLATE);
+  const made = await sandbox.run(['new', 'meetings', 'Standup', '--json'], { env });
+  assert.equal(made.status, 0, made.stderr);
+  const meeting = (JSON.parse((await sandbox.run(['list', '--json'], { env })).stdout) as Array<{ id: string; path: string; title?: string }>).find((held) => /standup/i.test(held.path))!;
+  const file = path.resolve(sandbox.root, meeting.path);
+  const untouched = readFileSync(file, 'utf8');
+  assert.match(untouched, /## Agenda\n\n-\n\n## Recap\n\n-\n/, 'the meeting starts as its template has it');
+
+  // untouched: nothing to send, said plainly, and nothing reaches Teams
+  const refused = await run(['publish', meeting.id, '--to', name, '--dry-run', '--json']);
+  assert.equal(refused.status, 1);
+  const plan = JSON.parse(refused.stdout) as { action: string; reason: string; skipped: string[] };
+  assert.equal(plan.action, 'refused');
+  assert.match(plan.reason, /only its template's text/);
+  assert.deepEqual(plan.skipped, ['Agenda', 'Recap']);
+  fake.graph.length = 0;
+  assert.equal((await run(['publish', meeting.id, '--to', name])).status, 1);
+  assert.equal(fake.graph.length, 0);
+
+  // one section changed: that one is sent, the other left out
+  writeFileSync(file, untouched.replace('## Agenda\n\n-\n', '## Agenda\n\n- Plan the release\n'));
+  assert.match(await ok(['publish', meeting.id, '--to', name, '--dry-run']), /Left out, still as the template has them or empty: Recap\./);
+  await ok(['publish', meeting.id, '--to', name]);
+  assert.match(content(), /<h2>Agenda<\/h2><ul><li>Plan the release<\/li><\/ul>/);
+  assert.doesNotMatch(content(), /Recap/);
+  const page = await sandbox.route<{ action: string }>('POST', 'plan', { body: { file: meeting.id, destination: name } });
+  assert.equal(page.action, 'none', 'the page and the command agree on what was sent');
+
+  // filled in later: the section joins the message, and the reply says so
+  fake.graph.length = 0;
+  writeFileSync(file, untouched.replace('## Agenda\n\n-\n', '## Agenda\n\n- Plan the release\n').replace('## Recap\n\n-\n', '## Recap\n\n- Shipped 0.4\n'));
+  const edited = JSON.parse(await ok(['publish', meeting.id, '--to', name, '--json'])) as { outcome: string; replied: boolean };
+  assert.deepEqual([edited.outcome, edited.replied], ['edited', true]);
+  assert.match(content(), /<h2>Recap<\/h2><ul><li>Shipped 0\.4<\/li><\/ul>/);
+  assert.match(fake.graph.find((request) => request.path.endsWith('/replies'))?.body.body.content ?? '', /Recap/);
+
+  // emptied back to the template: refused, and its rows still read
+  writeFileSync(file, untouched);
+  assert.equal((JSON.parse((await run(['publish', meeting.id, '--to', name, '--dry-run', '--json'])).stdout) as { action: string }).action, 'refused');
+  const rows = JSON.parse(await ok(['status', name, '--json'])) as Array<{ file: string; state: string }>;
+  assert.equal(rows.find((row) => row.file === meeting.id)?.state, 'changed');
+  const standing = await sandbox.route<{ rows: Array<{ destination: string; state: string }> }>('GET', 'standing', { query: { file: meeting.id } });
+  assert.equal(standing.rows.find((row) => row.destination === name)?.state, 'changed');
+});
+
+test('a top-level doc with no template leaves out an empty section, and one with only empty sections is refused', async () => {
+  await signIn(true);
+  const name = await destination();
+  writeDoc('# Overview\n\nFirst words.\n\n## Later\n\n- \n- [ ]\n');
+  await ok(['publish', DOC, '--to', name]);
+  assert.equal(content(), '<h1>Overview</h1><p>First words.</p>');
+  writeDoc('# Overview\n\n## Later\n\n<!-- to fill in -->\n');
+  const plan = JSON.parse((await run(['publish', DOC, '--to', name, '--dry-run', '--json'])).stdout) as { action: string };
+  assert.equal(plan.action, 'refused');
+});
+
+// ---- a sign-in made by an older version ---------------------------------------------------
+
+const stored = (): { scopes: string[]; refresh_token: string } => JSON.parse(readFileSync(credentials(), 'utf8')) as { scopes: string[]; refresh_token: string };
+const strip = (...scopes: string[]): void => {
+  const held = stored();
+  writeFileSync(credentials(), JSON.stringify({ ...held, scopes: held.scopes.filter((scope) => !scopes.includes(scope)) }));
+};
+const until = async (done: () => Promise<boolean> | boolean): Promise<void> => {
+  for (let tries = 0; tries < 100 && !(await done()); tries += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+};
+
+test('an older sign-in gains what it lacks, once, at its own level, and team names fill in', async () => {
+  await signIn(false);
+  strip('Team.ReadBasic.All', 'User.ReadBasic.All');
+  // added while Microsoft would not extend it: the channel has no team yet
+  fake.refuseScopes.push('Team.ReadBasic.All');
+  const link = 'https://teams.microsoft.com/l/channel/19%3Aupgrade%40thread.tacv2/General?groupId=11111111-2222-3333-4444-555555555555';
+  await ok(['connect', 'upgrade-me', '--channel', link]);
+  fake.refuseScopes.length = 0;
+  assert.equal(stored().scopes.includes('Team.ReadBasic.All'), false);
+
+  const team = async (): Promise<string | undefined> => (await sandbox.route<{ destinations: Array<{ name: string; team_name?: string }> }>('GET', 'state')).destinations.find((held) => held.name === 'upgrade-me')?.team_name;
+  await team();
+  await until(async () => (await team()) === 'Engineering');
+  assert.equal(await team(), 'Engineering');
+  const now = stored();
+  assert.ok(now.scopes.includes('Team.ReadBasic.All') && now.scopes.includes('User.ReadBasic.All'), now.scopes.join(' '));
+  assert.equal(now.scopes.includes('ChannelMessage.ReadWrite'), false, 'a plain sign-in stays plain');
+  assert.equal(now.refresh_token, REFRESH_ROTATED);
+  const account = (await sandbox.route<{ account: { can_name_teams: boolean; can_mention: boolean } }>('GET', 'state')).account;
+  assert.deepEqual([account.can_name_teams, account.can_mention], [true, true]);
+  await ok(['disconnect', 'upgrade-me']);
+});
+
+test('an editing sign-in asks for the editing level, and a refusal leaves it working as it was', async () => {
+  await signIn(true);
+  const name = await destination();
+  strip('TeamworkTag.Read');
+  fake.refuseScopes.push('TeamworkTag.Read');
+  const before = fake.forms.length;
+  type Search = { mentions: Array<{ kind: string; name: string }>; tags: string };
+  const found = await sandbox.route<Search>('POST', 'mentions', { body: { destination: name, query: 'janelle' } });
+  assert.deepEqual([found.mentions.map((held) => held.name), found.tags], [['Janelle Reyes'], 'unavailable']);
+  const upgrade = fake.forms.slice(before).filter((form) => form['grant_type'] === 'refresh_token' && (form['scope'] ?? '').includes('TeamworkTag.Read'));
+  assert.equal(upgrade.length, 1);
+  assert.match(upgrade[0]!['scope'] ?? '', /ChannelMessage\.ReadWrite/, 'editing stays editing');
+  assert.equal(stored().scopes.includes('TeamworkTag.Read'), false);
+  const account = (await sandbox.route<{ account: { can_edit: boolean; can_mention_tags: boolean } }>('GET', 'state')).account;
+  assert.deepEqual([account.can_edit, account.can_mention_tags], [true, false]);
+  await sandbox.route('POST', 'mentions', { body: { destination: name, query: 'janelle' } });
+  assert.equal(fake.forms.slice(before).filter((form) => form['grant_type'] === 'refresh_token' && (form['scope'] ?? '').includes('TeamworkTag.Read')).length, 1, 'one try per sign-in');
+  await ok(['publish', DOC, '--to', name]);
+  const tagless = await run(['publish', DOC, '--to', name, '--mention', 'Project Managers', '--dry-run']);
+  assert.equal(tagless.status, 1);
+  assert.match(tagless.stderr, /this sign-in cannot search tags/);
+
+  // granted instead: the tags come
+  fake.refuseScopes.length = 0;
+  await signIn(true);
+  strip('TeamworkTag.Read');
+  const granted = await sandbox.route<Search>('POST', 'mentions', { body: { destination: name, query: 'project' } });
+  assert.deepEqual([granted.mentions.map((held) => held.name), granted.tags], [['Project Managers'], 'ok']);
+  assert.ok(stored().scopes.includes('TeamworkTag.Read'));
+
+  // a sign-in that cannot mention says to update it at its level
+  strip('User.ReadBasic.All');
+  fake.refuseScopes.push('User.ReadBasic.All');
+  const refusedPeople = await run(['publish', DOC, '--to', name, '--mention', 'Janelle Reyes', '--dry-run']);
+  assert.match(refusedPeople.stderr, /Your sign-in cannot mention people\. Run `eidos teams login --edit` to update your sign-in\./);
+});
+
+test('tags that cannot be read leave the people found, and say so', async () => {
+  await signIn(true);
+  const name = await destination();
+  fake.failTags = 1;
+  const found = await sandbox.route<{ mentions: Array<{ name: string }>; tags: string; tags_error?: string }>('POST', 'mentions', { body: { destination: name, query: 'janelle' } });
+  assert.deepEqual(found.mentions.map((held) => held.name), ['Janelle Reyes']);
+  assert.equal(found.tags, 'failed');
+  assert.match(found.tags_error ?? '', /403/);
+  fake.failTags = 5;
+  const result = await run(['publish', DOC, '--to', name, '--mention', 'Project Managers', '--dry-run']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Nobody called Project Managers can be mentioned here, and the team's tags could not be read \(Teams answered 403/);
+});
+
+// ---- the sidebar ---------------------------------------------------------------------------
+
+interface SidebarRow {
+  destination: string;
+  state: string;
+  at: string | null;
+  by: string | null;
+  posted_at: string | null;
+  posted_by: string | null;
+  replies: number | null;
+  mentions: Array<{ name: string }>;
+  shared: string[];
+  posted_by_other: string | null;
+  since: { added: string[]; edited: string[]; removed: string[] } | null;
+  sent_text: string | null;
+  sections: string[];
+  skipped: Array<{ heading: string; reason: string }>;
+}
+const publishedPath = (): string => path.join(sandbox.root, '.eidos/plugins/teams/published.yaml');
+const editRecord = (key: string, name: string, edit: (sent: Record<string, unknown>) => Record<string, unknown>): void => {
+  const held = parseYaml(readFileSync(publishedPath(), 'utf8')) as { files: Record<string, Record<string, Record<string, unknown>>> };
+  held.files[key]![name] = edit(held.files[key]![name]!);
+  writeFileSync(publishedPath(), stringifyYaml(held));
+};
+
+test('the sidebar reads each channel from the root alone: its history, replies, what changed, and what is left out', async () => {
+  await signIn(true);
+  const name = await destination();
+  const row = async (): Promise<SidebarRow> => (await sandbox.route<{ rows: SidebarRow[] }>('GET', 'standing', { query: { file: DOC } })).rows.find((held) => held.destination === name)!;
+  writeDoc('---\nstatus: Draft\n---\n# Overview\n\nFirst words.\n\n## Plan\n\n- One\n\n## Later\n\n-\n');
+
+  // not published: what a first post would send
+  let now = await row();
+  assert.deepEqual([now.state, now.sections, now.skipped, now.sent_text, now.posted_at], ['unpublished', ['Plan'], [{ heading: 'Later', reason: 'empty' }], null, null]);
+
+  // a new message starts its history
+  await ok(['publish', DOC, '--to', name, '--property', 'status']);
+  now = await row();
+  assert.equal(now.state, 'current');
+  assert.equal(now.posted_at, now.at);
+  assert.equal(now.posted_by, now.by);
+  assert.equal(now.replies, 0);
+  assert.deepEqual(now.shared, ['Status']);
+  assert.equal(now.sent_text, '# Overview\nStatus: Draft\nFirst words.\n## Plan\n- One');
+
+  // changed: said as the reply will say it, and the message shown is still the one sent
+  writeDoc(`---\nstatus: Draft\n---\n# Overview\n\nFirst words.\n\n## Plan\n\n- One\n- Two\n\n## Notes\n\n${'x'.repeat(200)}\n`);
+  now = await row();
+  assert.equal(now.state, 'changed');
+  assert.deepEqual(now.since, { added: ['Notes', 'Plan: Two'], edited: [], removed: [] });
+  assert.match(now.sent_text ?? '', /- One$/);
+
+  // an edit carries the history, and a reply counts
+  const posted = now.posted_at;
+  assert.equal((JSON.parse(await ok(['publish', DOC, '--to', name, '--json'])) as { replied: boolean }).replied, true);
+  now = await row();
+  assert.deepEqual([now.posted_at, now.replies, now.since], [posted, 1, null]);
+  assert.notEqual(now.at, now.posted_at);
+
+  // a message gone from Teams is replaced, and the new one starts over
+  writeDoc(`---\nstatus: Draft\n---\n# Overview\n\nFirst words.\n\n## Plan\n\n- One\n- Two\n- Three\n`);
+  fake.failNext.push({ status: 404 });
+  assert.equal((JSON.parse(await ok(['publish', DOC, '--to', name, '--json'])) as { outcome: string }).outcome, 'replaced');
+  now = await row();
+  assert.equal(now.replies, 0);
+  assert.notEqual(now.posted_at, posted);
+
+  // a record an older version wrote knows only its latest publish, and stays unknown through an edit
+  editRecord(DOC, name, ({ posted_at: _at, posted_by: _by, replies: _replies, ...rest }) => rest);
+  now = await row();
+  assert.deepEqual([now.posted_at, now.posted_by, now.replies, now.state], [null, null, null, 'current']);
+  assert.ok(now.at);
+  writeDoc(`---\nstatus: Draft\n---\n# Overview\n\nFirst words.\n\n## Plan\n\n- One\n\n## Gone\n\n${'y'.repeat(200)}\n`);
+  await ok(['publish', DOC, '--to', name]);
+  now = await row();
+  assert.deepEqual([now.posted_at, now.replies], [null, null]);
+
+  // someone else's message: named, and a change takes a second message
+  editRecord(DOC, name, (sent) => ({ ...sent, by: 'Maya Ortiz' }));
+  writeDoc('---\nstatus: Draft\n---\n# Overview\n\nOther words.\n');
+  now = await row();
+  assert.equal(now.posted_by_other, 'Maya Ortiz');
 });
