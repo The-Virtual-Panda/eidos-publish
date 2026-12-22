@@ -38,8 +38,8 @@ function SignIn({ account, reload }: { account: Account | null; reload: () => vo
           label={t('signedInTo', { name: account.name })}
           hint={`${account.detail}. ${t('inviteHint')}`}
           control={
-            <Button disabled={busy} onClick={() => void act(() => host.post('logout'))}>
-              {t('signOut')}
+            <Button disabled={busy} aria-busy={busy} onClick={() => void act(() => host.post('logout'))}>
+              {busy ? t('signingOut') : t('signOut')}
             </Button>
           }
         />
@@ -87,7 +87,7 @@ function SignIn({ account, reload }: { account: Account | null; reload: () => vo
               })
             }
           >
-            {t('connect')}
+            {busy ? t('connecting') : t('connect')}
           </Button>
         </Row>
       </Stack>

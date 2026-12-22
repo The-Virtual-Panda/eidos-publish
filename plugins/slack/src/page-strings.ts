@@ -12,6 +12,8 @@ const en = {
   tokenHint: 'Starts with xoxb-. It stays on this machine.',
   connect: 'Connect',
   signOut: 'Disconnect',
+  connecting: 'Connecting…',
+  signingOut: 'Disconnecting…',
   inviteHint: 'For a private channel, invite the app with /invite in the channel.',
   linkHint: 'In Slack, choose Copy link on the channel, then paste it here. Its id works too.',
 };
@@ -28,6 +30,8 @@ const es: Partial<typeof en> = {
   tokenHint: 'Empieza por xoxb-. Se queda en este equipo.',
   connect: 'Conectar',
   signOut: 'Desconectar',
+  connecting: 'Conectando…',
+  signingOut: 'Desconectando…',
   inviteHint: 'Para un canal privado, invita a la aplicación con /invite en el canal.',
   linkHint: 'En Slack, elige Copiar enlace en el canal y pégalo aquí. También sirve su id.',
 };
@@ -44,6 +48,8 @@ const pt: Partial<typeof en> = {
   tokenHint: 'Começa com xoxb-. Fica neste computador.',
   connect: 'Conectar',
   signOut: 'Desconectar',
+  connecting: 'Conectando…',
+  signingOut: 'Desconectando…',
   inviteHint: 'Para um canal privado, convide o aplicativo com /invite no canal.',
   linkHint: 'No Slack, escolha Copiar link no canal e cole aqui. O id também funciona.',
 };
