@@ -270,8 +270,7 @@ test('Automations can publish: the step runs anywhere and says it leaves the mac
   writeFileSync(file, `name: Send it\nwhen: { on: by-name }\nask: never\nsteps:\n  - do: teams.publish\n    channel: ${name}\n    file: ${DOC}\n`);
   const saved = await sandbox.run(['automations', 'save', '--file', file], { env });
   assert.equal(saved.status, 0, saved.stderr);
-  const on = await sandbox.run(['automations', 'on', 'Send it'], { env });
-  assert.equal(on.status, 0, on.stderr);
+  // an automation run by name is Manual, so it is never turned on
   fake.graph.length = 0;
   const running = await sandbox.run(['automations', 'run', 'Send it', '--json'], { env });
   assert.notEqual(running.stdout, '', running.stderr);
